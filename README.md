@@ -2,9 +2,11 @@
 
 A modular, GPU-accelerated Synthetic Aperture Radar (SAR) simulator standardized on **NGA CPHD** and **SICD 1.3.0** formats, built end-to-end across six decoupled layers with an interactive 3D web workbench.
 
+[![CI](https://github.com/DSeahYS/Ultimate-SAR-Simulation/actions/workflows/ci.yml/badge.svg)](https://github.com/DSeahYS/Ultimate-SAR-Simulation/actions/workflows/ci.yml)
+
 ![SARSIM Coherent PO-SBR, FastSAR, and ISCE3 Workbench](docs/assets/pr06/ui_run_complete.png)
 
-> **50/50 pytest passing** across all 6 layers &middot; **52 live verification captures** &middot; **11.4 ms** exact `1024x1024` backprojection on RTX 5080 (`sm_120`) &middot; **0.000 dB** flat-plate & dihedral boresight error &middot; **1.5 mm** end-to-end trihedral localization &middot; **0** GPL packages in core runtime.
+> **68/68 GPU pytest** · **54/54 CPU CI** · **6 Vitest** · **1 Playwright smoke** · **61 live verification captures** · **11.4 ms** exact `1024x1024` backprojection on RTX 5080 (`sm_120`) · **0.000 dB** flat-plate & dihedral boresight error · **1.5 mm** end-to-end trihedral localization · **0** GPL packages in core runtime.
 
 ---
 
@@ -50,12 +52,47 @@ flowchart LR
     D -.->|"optional subprocess"| H["External FERS Binary\n(GPL-2.0, not linked)"]
 ```
 
-- **Single core virtualenv (`~/.venvs/sarsim`, Python 3.12):** `sarkit 1.12.1`, `sarpy 2.1.2`, `sionna-rt 2.2.1`, `mitsuba 3.9.1`, `drjit 1.5.0`, `fastsar 1.0.1`, `cupy-cuda12x 14.3.0`, `jax 0.12.2` (CUDA 12), `skyfield 1.55`, `trimesh 5.2.6`, `tifffile`, `fastapi 0.170.9`, and `numpy 2.6.0` coexist with zero version conflicts.
+- **Single core virtualenv (`~/.venvs/sarsim`, Python 3.12):** `sarkit 1.12.1`, `sarpy 2.1.2`, `sionna-rt 2.2.1`, `mitsuba 3.9.1`, `drjit 1.5.0`, `fastsar 1.0.1`, `cupy-cuda12x 14.3.0`, `jax 0.12.2` (CUDA 12.9), `skyfield 1.55`, `trimesh 5.2.6`, `tifffile`, `fastapi 0.170.9`, and `numpy 2.6.0` coexist with zero version conflicts.
+- **Modular package layout (`v2-02`):** Refactored the former `physics`, `cli`, and `api` monoliths into cohesive modules (post-refactor max `14.1 KB` across refactored modules; `src/sarsim/physics/polarimetry.py`).
 - **Isolated optional InSAR env (`~/miniconda3/envs/isce3_env`):** `isce3-cuda 0.25.23` stays isolated via `conda-forge` so HDF5 and CUDA pins never touch the core virtualenv.
 
 ---
 
 ## Visual Showcase
+
+### `FastSAR 1.0.1` Stack InSAR, Autofocus & RGIQE (`v2-03`)
+
+Native `FastSAR 1.0.1` multi-pass stack coherence/InSAR, phase-gradient autofocus, and RGIQE/RNIIRS quality telemetry exposed via `sarsim` CLI commands.
+
+| Stack InSAR (`4.0 mm` -> `3.991 mm`, `coh 0.9998`) | Autofocus (`3.0 rad` quad -> `-13.24 dB` PSLR) |
+| :---: | :---: |
+| ![FastSAR stack InSAR](docs/assets/v2/fastsar_stack_insar.png) | ![FastSAR autofocus](docs/assets/v2/fastsar_autofocus.png) |
+| **RGIQE Quality Card (RNIIRS `6.63`, `-13.26 dB` PSLR)** | |
+| ![FastSAR RGIQE card](docs/assets/v2/fastsar_rgiqe_card.png) | |
+
+---
+
+### Dynamic GMTI, Micro-Doppler, PTD/MEC Diffraction & Correlated Clutter (`v2-04`)
+
+Moving-target kinematics, wedge edge diffraction (`PTD/MEC`), K-distributed correlated clutter, and sea/foliage scattering models.
+
+| Dynamic Micro-Doppler (`2125.0 Hz` vs `2095.85 Hz`, `1.39%` err) | GMTI Azimuth Shift (`-500.0 m`, `0.0 m` err) |
+| :---: | :---: |
+| ![Dynamic micro-Doppler](docs/assets/v2/dynamic_micro_doppler.png) | ![GMTI azimuth shift](docs/assets/v2/gmti_azimuth_shift.png) |
+| **PTD/MEC Wedge Diffraction (symmetry err `5.90e-13`)** | **K-Distributed Clutter (`M2=3.036` vs `3.0`, `1.98x2.97 m`)** |
+| ![PTD/MEC wedge](docs/assets/v2/ptd_mec_wedge.png) | ![K-distribution clutter](docs/assets/v2/clutter_k_distribution.png) |
+| **Sea (`+6.58 dB` VV-HH) & Foliage (`-58.6 dB` @ `30 m`)** | |
+| ![Sea and foliage models](docs/assets/v2/sea_foliage_models.png) | |
+
+---
+
+### ATR Dataset Pipeline & Multi-Format Exporters (`v2-05`)
+
+Deterministic parameter-sweep generator emitting validated SICD products with projected bboxes/masks (`8/8` peak-in-bbox, `0.0183 s` idempotent resume), COCO JSON (`17.0 KB`), and WebDataset `.tar` shards (`1.15 MB`, `32` members).
+
+| ATR Dataset Gallery (`trihedral_1m` & `dihedral_1m`, `train=4 / val=2 / test=2`) |
+| :---: |
+| ![ATR dataset gallery](docs/assets/v2/atr_dataset_gallery.png) |
 
 ### Interactive 3D Workbench & Web UI (`PR-06`)
 
@@ -193,19 +230,48 @@ npm --prefix apps/web run dev -- --port 5173
 
 Open `http://localhost:5173`, pick a preset, tweak frequency/bandwidth/squint/PRF, toggle bounce layers `Order 1`–`Order 3`, and inspect calibrated SICD imagery and IPR metrics live.
 
+### Docker & DevContainer Quickstart
+
+The multi-stage [`Dockerfile`](Dockerfile) builds on `nvidia/cuda:12.9.1-runtime-ubuntu24.04` (matching `uv.lock`'s Blackwell `sm_120` CUDA 12.9 runtime), installs `uv 0.14.0` and Node.js 22, pre-builds `apps/web/dist`, runs as non-root user `sarsim`, and exposes `HEALTHCHECK` on `http://127.0.0.1:8000/api/health`. Optional `isce3-cuda` (US EAR99 NLR) remains isolated outside the default image.
+
+```bash
+# Start the GPU-enabled FastAPI server on port 8000
+docker compose up --build sarsim
+
+# Start the API plus optional Vite dev server profile on port 5173
+docker compose --profile dev up --build
+```
+
+For VS Code / Dev Containers, open the repository and reopen in container using [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) (`--gpus=all`, ports `8000`/`5173`, Python/Ruff/ESLint extensions, `postCreateCommand: "sarsim doctor"`).
+
 ---
 
-## Verification & Quality Gates
+## CI & Verification Gates
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pushes to `main` and every pull request:
+- **`python-cpu`:** `uv sync --frozen --extra api --extra dev`, `ruff check src tests scripts`, `mypy src`, `scripts/check_licenses.py`, and `pytest -m "not gpu and not isce3"` (**54/54 CPU CI**).
+- **`web`:** `npm --prefix apps/web ci`, `npm --prefix apps/web run build`, and `npm --prefix apps/web test` (**6 Vitest** unit tests).
+
+Local full-stack checks (including RTX 5080 GPU and optional `isce3_env` tests):
 
 ```bash
 ruff check src tests scripts
 mypy src
 python scripts/check_licenses.py
-pytest tests/io/ tests/scene/ tests/physics/ tests/rf/ tests/imaging/ tests/e2e/
+pytest -m "not gpu and not isce3"
+pytest tests/
 npm --prefix apps/web run build
+npm --prefix apps/web test
+npm --prefix apps/web run test:e2e
 ```
 
-All 50 pytest cases pass across `io`, `scene`, `physics`, `rf`, `imaging`, and `e2e` (including live `isce3.cuda.signal.Crossmul` + `ICU` execution on RTX 5080).
+Current status: **68/68 GPU pytest** · **54/54 CPU CI** · **6 Vitest** · **1 Playwright smoke** (including live `isce3.cuda.signal.Crossmul` + `ICU` execution on RTX 5080).
+
+---
+
+## Repository Hygiene
+
+See [`docs/REPO_HYGIENE.md`](docs/REPO_HYGIENE.md) for why existing `docs/assets/` PNGs remain plain git blobs, how `.gitattributes` configures opt-in Git LFS strictly for future heavy binary fixtures (`*.glb`, `*.gltf`, `*.ply`, `*.cphd`, `*.crsd`, `*.sicd`, `*.sidd`, `*.tar`, `*.zarr`), and migration commands if assets move to LFS or GitHub Releases later.
 
 ---
 
@@ -243,3 +309,9 @@ All 50 pytest cases pass across `io`, `scene`, `physics`, `rf`, `imaging`, and `
 | `pr-05-fastsar-imaging` | `FastSAR` GPU BP/FFBP/PFA, IPR & calibrated RCS metrics, `sarsim run` E2E CLI |
 | `pr-06-insar-ui` | Isolated `isce3-cuda` InSAR bridge, FastAPI backend, React/Three.js 3D workbench |
 | `pr-07-readme-showcase` | 52 committed showcase assets under `docs/assets/` and full visual `README.md` |
+| `v2-01-ci-frontend-tests` | GitHub Actions CPU CI, pytest markers, Vitest (6), and Playwright smoke (1) |
+| `v2-02-refactor-monoliths` | Split `physics`, `cli`, and `api` monoliths into cohesive modules (max `14.1 KB`) |
+| `v2-03-fastsar-v1-features` | Native `FastSAR 1.0.1` `process_stack`, autofocus, and RGIQE/RNIIRS telemetry |
+| `v2-04-dynamic-diffraction-clutter` | GMTI micro-Doppler dynamics, PTD/MEC wedge diffraction, K-dist clutter, sea/foliage |
+| `v2-05-atr-dataset-pipeline` | Deterministic ATR sweep generator with COCO JSON and WebDataset exporters |
+| `v2-06-cuda-docker-lfs` | CUDA 12.9 Dockerfile, Compose, DevContainer, LFS policy, and v2 README showcase |

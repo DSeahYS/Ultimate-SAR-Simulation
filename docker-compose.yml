@@ -1,0 +1,48 @@
+services:
+  sarsim:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sarsim:cuda12.9
+    ports:
+      - "8000:8000"
+    environment:
+      XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+    volumes:
+      - sarsim-runs:/home/sarsim/sarsim-runs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+
+  # Optional Vite dev server for `apps/web` (`docker compose --profile dev up`).
+  # Note: apps/web/vite.config.ts proxies `/api` to http://127.0.0.1:8000;
+  # for container-to-container proxying, either update the proxy target to
+  # http://sarsim:8000 or attach this service via `network_mode: service:sarsim`
+  # and expose port 5173 on the `sarsim` service.
+  web:
+    profiles: ["dev"]
+    image: node:22-bookworm-slim
+    working_dir: /app
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5173 --strictPort"
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./apps/web:/app
+      - web-node-modules:/app/node_modules
+    depends_on:
+      sarsim:
+        condition: service_healthy
+
+volumes:
+  sarsim-runs:
+  web-node-modules:

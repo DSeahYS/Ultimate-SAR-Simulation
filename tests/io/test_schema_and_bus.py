@@ -241,5 +241,6 @@ def test_doctor_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "sionna.rt:" in out
     assert "mitsuba:" in out
     assert "drjit:" in out
-    assert "fastsar: NOT_INSTALLED" in out
+    assert "fastsar:" in out
+    assert "fastsar_cuda:" in out
     assert "isce3: NOT_INSTALLED" in out

@@ -27,6 +27,10 @@ physics = [
     "mitsuba>=3.7",
     "drjit>=1.0",
 ]
+imaging = [
+    "fastsar[cuda,io]>=1.0",
+    "jax[cuda12]>=0.6.2",
+]
 dev = [
     "pytest",
     "ruff",
@@ -55,7 +59,19 @@ mypy_path = "src"
 packages = ["sarsim"]
 
 [[tool.mypy.overrides]]
-module = ["sarkit.*", "sarpy.*", "scipy.*", "lxml.*", "skyfield.*", "sionna.*"]
+module = [
+    "sarkit.*",
+    "sarpy.*",
+    "scipy.*",
+    "lxml.*",
+    "skyfield.*",
+    "sionna.*",
+    "fastsar.*",
+    "cupy.*",
+    "jax.*",
+    "torch.*",
+    "torchsar.*",
+]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

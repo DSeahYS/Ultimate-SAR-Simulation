@@ -87,3 +87,7 @@ disallow_untyped_calls = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "gpu: requires an NVIDIA CUDA/RTX GPU",
+    "isce3: requires the optional isolated isce3_env",
+]

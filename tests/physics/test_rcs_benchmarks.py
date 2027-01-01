@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -19,13 +20,11 @@ from sarsim.physics.analytical import (
     trihedral_rcs_m2,
 )
 from sarsim.physics.optix_probe import probe_optix_prerequisites
-from sarsim.physics.sionna_backend import (
-    SionnaRTBackend,
-    build_triangle_set_from_mesh,
-    coherent_jones_sum,
-)
 from sarsim.scene.loader import load_scene_mesh
 from sarsim.scene.materials import MaterialProperties, get_material
+
+if TYPE_CHECKING:
+    from sarsim.physics.sionna_backend import SionnaRTBackend
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = REPO_ROOT / "fixtures" / "benchmarks"
@@ -95,6 +94,8 @@ def _subdivide_flat_plate(n_side: int) -> tuple[np.ndarray, np.ndarray]:
 
 @pytest.fixture(scope="module")
 def gpu_backend() -> SionnaRTBackend:
+    from sarsim.physics.sionna_backend import SionnaRTBackend
+
     return SionnaRTBackend(
         max_bounces=5,
         rays_per_lambda=5.0,
@@ -134,13 +135,17 @@ def test_optix_probe_structure() -> None:
         assert len(result["reasons"]) >= 1
 
 
+@pytest.mark.gpu
 def test_protocol_and_gpu_backend(gpu_backend: SionnaRTBackend) -> None:
     assert isinstance(gpu_backend, RayTracerBackend)
     assert gpu_backend.variant.startswith("cuda_")
     assert gpu_backend.backend_used in {"drjit_cuda_bvh", "mitsuba_optix"}
 
 
+@pytest.mark.gpu
 def test_flat_plate_boresight_and_sinc(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh, coherent_jones_sum
+
     mesh = load_scene_mesh(BENCH_DIR / "flat_plate_1m.obj")
     scene = build_triangle_set_from_mesh(mesh.vertices, mesh.faces, get_material("pec"))
     angles_deg = np.array([-15.0, -5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 5.0, 15.0], dtype=np.float64)
@@ -170,7 +175,10 @@ def test_flat_plate_boresight_and_sinc(gpu_backend: SionnaRTBackend) -> None:
         assert abs(meas_i - rcs_to_dbsm(th_val)) <= 1.0
 
 
+@pytest.mark.gpu
 def test_dihedral_double_bounce_and_quad_pol(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh, coherent_jones_sum
+
     mesh = load_scene_mesh(BENCH_DIR / "dihedral_1m.obj")
     pec = get_material("pec")
     u_dh = np.array([1.0, 1.0, 0.0], dtype=np.float64) / math.sqrt(2.0)
@@ -207,7 +215,10 @@ def test_dihedral_double_bounce_and_quad_pol(gpu_backend: SionnaRTBackend) -> No
     assert abs(hv - vh) < 0.1
 
 
+@pytest.mark.gpu
 def test_trihedral_central_cone(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh, coherent_jones_sum
+
     mesh = load_scene_mesh(BENCH_DIR / "trihedral_1m.obj")
     scene = build_triangle_set_from_mesh(mesh.vertices, mesh.faces, get_material("pec"))
     center = np.array([0.25, 0.25, 0.25], dtype=np.float64)
@@ -227,7 +238,10 @@ def test_trihedral_central_cone(gpu_backend: SionnaRTBackend) -> None:
         assert abs(hh_db - th_db) <= 2.5, f"pulse {p_idx}: {hh_db:.2f} vs {th_db:.2f} dBsm"
 
 
+@pytest.mark.gpu
 def test_bvh_matches_direct_moller_trumbore(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh, coherent_jones_sum
+
     # 10 x 10 grid = 200 triangles > _DIRECT_TRI_THRESHOLD (64), forcing threaded BVH path.
     v_sub, f_sub = _subdivide_flat_plate(10)
     assert f_sub.shape[0] == 200
@@ -246,7 +260,10 @@ def test_bvh_matches_direct_moller_trumbore(gpu_backend: SionnaRTBackend) -> Non
         assert abs(d0 - d1) < 0.05
 
 
+@pytest.mark.gpu
 def test_squint_occlusion_and_permittivity_sweep(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh, coherent_jones_sum
+
     # Occluder concrete box blocks PEC target box at 20 deg squint, clear at 0 deg squint.
     vb, fb = _box_mesh((-0.3, 0.3), (-0.3, 0.3), (0.0, 0.6))
     va, fa = _box_mesh((0.40, 2.00), (2.10, 3.10), (0.0, 2.6))
@@ -298,7 +315,10 @@ def test_squint_occlusion_and_permittivity_sweep(gpu_backend: SionnaRTBackend) -
     assert all(b > a for a, b in zip(vals[:-1], vals[1:], strict=True)), f"Not monotonic: {vals}"
 
 
+@pytest.mark.gpu
 def test_bounce_layers_wall_ground_range(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh
+
     # Vertical wall at x=0, flat ground at z=0, wing wall at y=-0.6.
     v_wall = np.array(
         [[0.0, -0.6, 0.0], [0.0, 0.8, 0.0], [0.0, 0.8, 1.2], [0.0, -0.6, 1.2]], dtype=np.float64
@@ -328,6 +348,7 @@ def test_bounce_layers_wall_ground_range(gpu_backend: SionnaRTBackend) -> None:
     assert abs(peak_r2 - r0) < 0.06
 
 
+@pytest.mark.gpu
 def test_cli_benchmark_rcs_and_trace(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     rc = main(["benchmark-rcs", "--target", "all", "--rays-per-lambda", "4.0"])
     assert rc == 0

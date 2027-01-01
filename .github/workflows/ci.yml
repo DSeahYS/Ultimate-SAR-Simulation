@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync CPU, API, and dev dependencies
+        run: uv sync --frozen --extra api --extra dev
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check src tests scripts
+
+      - name: Type-check with mypy
+        run: uv run --no-sync mypy src
+
+      - name: Check core runtime dependency licenses
+        run: uv run --no-sync python scripts/check_licenses.py
+
+      - name: Run CPU pytest suite
+        run: uv run --no-sync pytest -m "not gpu and not isce3"
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm --prefix apps/web ci
+
+      - name: Type-check and build web app
+        run: npm --prefix apps/web run build
+
+      - name: Run Vitest unit tests
+        run: npm --prefix apps/web test

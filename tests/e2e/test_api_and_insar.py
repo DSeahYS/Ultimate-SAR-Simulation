@@ -173,6 +173,7 @@ def test_isce3_bridge_notice_and_missing_env(tmp_path: Path) -> None:
         run_repeat_pass_insar(ref, ref[:, :8], wavelength_m=0.03, python_path=missing_py)
 
 
+@pytest.mark.isce3
 @pytest.mark.skipif(not DEFAULT_ISCE3_PYTHON.exists(), reason="isolated isce3_env not installed")
 def test_isce3_bridge_live_repeat_pass_and_tropo() -> None:
     wl = C0_MPS / 10.0e9

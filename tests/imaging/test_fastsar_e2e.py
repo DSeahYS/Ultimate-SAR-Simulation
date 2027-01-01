@@ -142,6 +142,7 @@ def test_torch_ops_optional_boundary() -> None:
             require_torchsar()
 
 
+@pytest.mark.gpu
 def test_fastsar_modes_algorithms_and_sarpy_parity(tmp_path: Path) -> None:
     scenario = load_scenario(SCENARIO_DIR / "trihedral_spotlight.yaml", check_paths=True)
     imager = FastSARBackend(algorithm="bp", mode="spotlight", backend="auto", window=False)
@@ -221,6 +222,7 @@ def test_fastsar_modes_algorithms_and_sarpy_parity(tmp_path: Path) -> None:
         assert meta_m["sicd_mode_type"] == sicd_mode_type
 
 
+@pytest.mark.gpu
 def test_cli_run_and_form_image_e2e_smoke(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

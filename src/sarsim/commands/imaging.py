@@ -217,6 +217,87 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_dem_arg(raw: str | None) -> str | float | None:
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+
+def cmd_process_stack(args: argparse.Namespace) -> int:
+    from sarsim.imaging.stack import run_process_stack
+
+    reg = None if args.register == "none" else str(args.register)
+    extent: tuple[float, float] | None = None
+    if args.extent is not None:
+        extent = (float(args.extent[0]), float(args.extent[1]))
+    res = run_process_stack(
+        [Path(p) for p in args.cphds],
+        Path(args.out),
+        product=args.product,
+        dem=_parse_dem_arg(args.dem),
+        geoid=args.geoid,
+        register=reg,
+        troposphere=str(args.troposphere),
+        spacing=args.spacing,
+        extent=extent,
+        backend=str(args.backend),
+        precision=str(args.precision),
+    )
+    print(json.dumps(res.to_dict(), indent=2))
+    return 0
+
+
+def cmd_autofocus(args: argparse.Namespace) -> int:
+    from sarsim.imaging.stack import run_autofocus
+
+    parsed = _parse_grid_and_spacing(args)
+    if parsed is None:
+        return 1
+    grid_size, pixel_spacing = parsed
+
+    res = run_autofocus(
+        Path(args.cphd),
+        Path(args.out),
+        mode=args.mode,
+        rounds=int(args.rounds),
+        grid_size=grid_size,
+        pixel_spacing_m=pixel_spacing,
+        window=bool(args.window),
+        backend=str(args.backend),
+        precision=str(args.precision),
+        metrics_json=Path(args.metrics_json) if args.metrics_json is not None else None,
+    )
+    print(json.dumps(res.to_dict(), indent=2))
+    return 0
+
+
+def cmd_quality(args: argparse.Namespace) -> int:
+    from sarsim.imaging.stack import estimate_rgiqe
+
+    report = estimate_rgiqe(
+        Path(args.sicd),
+        snr_db=args.snr_db,
+        cphd_path=Path(args.cphd) if args.cphd is not None else None,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"source: {report.source}")
+        print(f"shape: {report.image_shape[0]}x{report.image_shape[1]}")
+        print(f"bandwidth_area_cpm2: {report.bandwidth_area_cpm2:.4f}")
+        print(f"snr_db: {report.snr_db:.2f} ({report.snr_source})")
+        print(f"information_density: {report.information_density:.4f}")
+        print(f"predicted_rniirs: {report.predicted_rniirs:.3f}")
+        print(
+            f"contrast={report.contrast:.3f} entropy={report.entropy:.3f} "
+            f"sharpness={report.sharpness:.6f}"
+        )
+    return 0
+
+
 def register_imaging_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p_img = sub.add_parser("form-image", help="Form validated NGA SICD image from CPHD via FastSAR")
     p_img.add_argument("--cphd", required=True, help="Input .cphd file path")
@@ -291,3 +372,90 @@ def register_imaging_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         default=None,
         help="Optional analytical reference RCS [dBsm] for metrics.json error reporting",
     )
+
+    p_stk = sub.add_parser(
+        "process-stack",
+        help="Process multi-pass CPHD stack via native FastSAR 1.0.1 process_stack",
+    )
+    p_stk.add_argument("--cphds", nargs="+", required=True, help="Two or more input .cphd paths")
+    p_stk.add_argument("--out", required=True, help="Output directory for stack product artifacts")
+    p_stk.add_argument(
+        "--product",
+        choices=("mean", "coherence", "change", "interferogram", "coherent_sum"),
+        default="mean",
+        help="Stack product type",
+    )
+    p_stk.add_argument(
+        "--dem",
+        default=None,
+        help="Optional DEM GeoTIFF path or constant ellipsoid height [m] (interferogram only)",
+    )
+    p_stk.add_argument(
+        "--geoid",
+        type=float,
+        default=None,
+        help="Optional geoid undulation [m] added to DEM heights",
+    )
+    p_stk.add_argument("--spacing", type=float, default=None, help="Output pixel spacing [m]")
+    p_stk.add_argument(
+        "--extent",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("X_M", "Y_M"),
+        help="Optional scene extent [m] (across, along LOS)",
+    )
+    p_stk.add_argument(
+        "--register",
+        choices=("fourier", "reform", "none"),
+        default="fourier",
+        help="Co-registration method",
+    )
+    p_stk.add_argument(
+        "--troposphere",
+        default="auto",
+        help="Troposphere correction mode forwarded to FastSAR",
+    )
+    p_stk.add_argument("--backend", default="auto", help="FastSAR backend (auto|cuda|cpu|jax)")
+    p_stk.add_argument(
+        "--precision",
+        choices=("float32", "float64"),
+        default="float32",
+        help="FastSAR formation precision",
+    )
+
+    p_af = sub.add_parser(
+        "autofocus",
+        help="Run native FastSAR 1.0.1 autofocus on a CPHD and write a validated SICD",
+    )
+    p_af.add_argument("--cphd", required=True, help="Input .cphd file path")
+    p_af.add_argument("--out", required=True, help="Output focused .sicd file path")
+    p_af.add_argument("--metrics-json", default=None, help="Optional JSON path for focus metrics")
+    p_af.add_argument(
+        "--mode",
+        choices=("pga_cphd", "quadratic", "pga", "spatially_variant", "spatially_variant_pga"),
+        default="pga_cphd",
+        help="Autofocus mode",
+    )
+    p_af.add_argument("--rounds", type=int, default=2, help="Number of PGA CPHD rounds")
+    p_af.add_argument("--grid-rows", type=int, default=None, help="Output grid rows (range)")
+    p_af.add_argument("--grid-cols", type=int, default=None, help="Output grid cols (azimuth)")
+    p_af.add_argument("--row-ss", type=float, default=None, help="Row spacing [m]")
+    p_af.add_argument("--col-ss", type=float, default=None, help="Column spacing [m]")
+    p_af.add_argument("--window", action="store_true", help="Apply Taylor windowing")
+    p_af.add_argument("--backend", default="auto", help="FastSAR backend (auto|cuda|cpu|jax)")
+    p_af.add_argument(
+        "--precision",
+        choices=("float32", "float64"),
+        default="float32",
+        help="FastSAR formation precision",
+    )
+
+    p_q = sub.add_parser(
+        "quality",
+        help="Compute RGIQE / RNIIRS quality telemetry on a SICD via FastSAR 1.0.1",
+    )
+    p_q.add_argument("--sicd", required=True, help="Input .sicd file path")
+    p_q.add_argument("--snr-db", type=float, default=None, help="Optional explicit SNR [dB]")
+    p_q.add_argument("--cphd", default=None, help="Optional source .cphd for Radiometry SNR")
+    p_q.add_argument("--json", action="store_true", help="Emit JSON report")

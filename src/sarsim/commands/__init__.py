@@ -2,7 +2,14 @@
 
 from sarsim.commands.bus import cmd_roundtrip_bus, cmd_validate_scenario, register_bus_parsers
 from sarsim.commands.doctor import OPTIONAL_BACKENDS, cmd_doctor, register_doctor_parser
-from sarsim.commands.imaging import cmd_form_image, cmd_run, register_imaging_parsers
+from sarsim.commands.imaging import (
+    cmd_autofocus,
+    cmd_form_image,
+    cmd_process_stack,
+    cmd_quality,
+    cmd_run,
+    register_imaging_parsers,
+)
 from sarsim.commands.physics import cmd_benchmark_rcs, cmd_trace, register_physics_parsers
 from sarsim.commands.rf import cmd_synthesize_cphd, register_rf_parsers
 from sarsim.commands.scene import (
@@ -13,11 +20,14 @@ from sarsim.commands.scene import (
 
 __all__ = [
     "OPTIONAL_BACKENDS",
+    "cmd_autofocus",
     "cmd_benchmark_rcs",
     "cmd_doctor",
     "cmd_form_image",
     "cmd_generate_trajectory",
     "cmd_prepare_scene",
+    "cmd_process_stack",
+    "cmd_quality",
     "cmd_roundtrip_bus",
     "cmd_run",
     "cmd_synthesize_cphd",

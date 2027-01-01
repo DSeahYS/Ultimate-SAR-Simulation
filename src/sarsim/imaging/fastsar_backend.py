@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -13,7 +14,7 @@ import sarkit.wgs84 as wgs84
 from numpy.typing import NDArray
 
 from sarsim.imaging.metrics import compute_coherent_gain
-from sarsim.io.sicd_bus import validate_sicd, write_sicd
+from sarsim.io.sicd_bus import read_sicd, validate_sicd, write_sicd
 from sarsim.schema.scenario import ScenarioSpec
 
 CollectionMode = Literal["spotlight", "sliding_spotlight", "stripmap", "burst"]
@@ -191,8 +192,15 @@ class FastSARBackend:
         e2_local: FloatArray | None = None,
         center_local: FloatArray | None = None,
         pulses: tuple[int, int] | None = None,
+        dem: str | Path | float | Callable[[Any, Any], Any] | None = None,
+        geoid: float | None = None,
     ) -> tuple[NDArray[np.complex64], dict[str, Any]]:
-        """Read ``cphd_path``, form complex image, write validated ``sicd_path``, return both."""
+        """Read ``cphd_path``, form complex image, write validated ``sicd_path``, return both.
+
+        ``fastsar.form_image`` does not accept ``dem``; when ``dem`` is supplied this
+        method forwards directly to ``fastsar.process_cphd(..., dem=dem, geoid=geoid)``
+        which runs ``fastsar.terrain.focus`` natively on ground-plane spotlight axes.
+        """
         _ensure_nv_env()
         import fastsar
         import fastsar.io as fio
@@ -242,6 +250,73 @@ class FastSARBackend:
             row_ss, col_ss = 0.5, 0.5
 
         use_window = self.window if window is None else bool(window)
+
+        if dem is not None:
+            if algo == "pfa":
+                raise ValueError(
+                    "dem= forwards to fastsar.process_cphd terrain focusing, "
+                    "which does not support algorithm='pfa'"
+                )
+            if (
+                e1_local is not None
+                or e2_local is not None
+                or center_local is not None
+                or pulses is not None
+            ):
+                raise ValueError(
+                    "dem= uses fastsar.process_cphd LOS ground axes; omit "
+                    "e1_local, e2_local, center_local, and pulses"
+                )
+            t0_dem = time.perf_counter()
+            out_path = Path(sicd_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pc_out = fastsar.process_cphd(
+                str(Path(cphd_path)),
+                str(out_path),
+                product="sicd",
+                plane="ground",
+                autofocus=False,
+                weighting="taylor" if use_window else "uniform",
+                spacing=(col_ss, row_ss),
+                extent=(float(n_cols) * col_ss, float(n_rows) * row_ss),
+                mode="exact" if algo == "bp" else "auto",
+                backend=resolved_backend,
+                precision=self.ffbp_precision,
+                dem=dem,
+                geoid=geoid,
+            )
+            sicd_errors_dem: list[str] = validate_sicd(out_path) if self.validate_output else []
+            if sicd_errors_dem:
+                raise RuntimeError(f"Generated SICD failed validation: {sicd_errors_dem}")
+            img_dem, dem_meta = read_sicd(out_path)
+            t1_dem = time.perf_counter()
+            terrain_raw = pc_out.get("terrain")
+            terrain_info = (
+                {
+                    str(k): (v.tolist() if isinstance(v, np.ndarray) else v)
+                    for k, v in terrain_raw.items()
+                }
+                if isinstance(terrain_raw, dict)
+                else None
+            )
+            dem_result_meta: dict[str, Any] = {
+                "sicd_path": str(out_path),
+                "cphd_path": str(cphd_path),
+                "fastsar_api": "process_cphd",
+                "algorithm": algo,
+                "mode": coll_mode,
+                "sicd_mode_type": _SICD_MODE_MAP[coll_mode],
+                "backend": resolved_backend,
+                "window": use_window,
+                "sicd_shape": [int(img_dem.shape[0]), int(img_dem.shape[1])],
+                "row_ss_m": float(dem_meta["row_ss_m"]),
+                "col_ss_m": float(dem_meta["col_ss_m"]),
+                "terrain": terrain_info,
+                "sicd_errors": sicd_errors_dem,
+                "timing_s": {"total": round(t1_dem - t0_dem, 4)},
+            }
+            self.last_metadata = dem_result_meta
+            return img_dem, dem_result_meta
 
         t0 = time.perf_counter()
         read_kwargs: dict[str, Any] = {"meta": True}

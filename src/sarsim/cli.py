@@ -6,11 +6,14 @@ from collections.abc import Callable
 
 from sarsim.commands import (
     OPTIONAL_BACKENDS,
+    cmd_autofocus,
     cmd_benchmark_rcs,
     cmd_doctor,
     cmd_form_image,
     cmd_generate_trajectory,
     cmd_prepare_scene,
+    cmd_process_stack,
+    cmd_quality,
     cmd_roundtrip_bus,
     cmd_run,
     cmd_synthesize_cphd,
@@ -42,6 +45,9 @@ _DISPATCH: dict[str, Callable[[argparse.Namespace], int]] = {
     "benchmark-rcs": cmd_benchmark_rcs,
     "synthesize-cphd": cmd_synthesize_cphd,
     "form-image": cmd_form_image,
+    "process-stack": cmd_process_stack,
+    "autofocus": cmd_autofocus,
+    "quality": cmd_quality,
     "run": cmd_run,
 }
 

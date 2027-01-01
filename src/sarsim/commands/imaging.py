@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from sarsim.io.cphd_bus import validate_cphd, write_cphd
+from sarsim.rf.channel import RFChannelEngine
+from sarsim.schema.scenario import ScenarioValidationError, load_scenario
+from sarsim.trajectory.airborne import AirborneSplineTrajectoryProvider
+from sarsim.trajectory.spaceborne import SpaceborneTrajectoryProvider
+
+
+def _parse_grid_and_spacing(
+    args: argparse.Namespace,
+) -> tuple[tuple[int, int] | None, tuple[float, float] | None] | None:
+    grid_size: tuple[int, int] | None = None
+    if args.grid_rows is not None and args.grid_cols is not None:
+        grid_size = (int(args.grid_rows), int(args.grid_cols))
+    elif args.grid_rows is not None or args.grid_cols is not None:
+        print("ERROR: --grid-rows and --grid-cols must be supplied together", file=sys.stderr)
+        return None
+
+    pixel_spacing: tuple[float, float] | None = None
+    if args.row_ss is not None and args.col_ss is not None:
+        pixel_spacing = (float(args.row_ss), float(args.col_ss))
+    elif args.row_ss is not None or args.col_ss is not None:
+        print("ERROR: --row-ss and --col-ss must be supplied together", file=sys.stderr)
+        return None
+    return grid_size, pixel_spacing
+
+
+def cmd_form_image(args: argparse.Namespace) -> int:
+    from sarsim.imaging.fastsar_backend import FastSARBackend
+
+    scenario = None
+    if args.scenario is not None:
+        try:
+            scenario = load_scenario(Path(args.scenario), check_paths=False)
+        except ScenarioValidationError as exc:
+            for field, msg in exc.errors:
+                print(f"ERROR {field}: {msg}", file=sys.stderr)
+            return 1
+
+    parsed = _parse_grid_and_spacing(args)
+    if parsed is None:
+        return 1
+    grid_size, pixel_spacing = parsed
+
+    imager = FastSARBackend(
+        algorithm=args.algorithm,
+        mode=args.mode,
+        backend=str(args.backend),
+        window=bool(args.window),
+        require_gpu=bool(args.require_gpu),
+    )
+    _img, img_meta = imager.form_image_with_meta(
+        scenario,
+        Path(args.cphd),
+        Path(args.out),
+        grid_size=grid_size,
+        pixel_spacing_m=pixel_spacing,
+    )
+    print(json.dumps(img_meta, indent=2))
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    from sarsim.imaging.fastsar_backend import FastSARBackend
+    from sarsim.imaging.metrics import measure_ipr
+    from sarsim.physics.sionna_backend import SionnaRTBackend
+
+    try:
+        spec = load_scenario(Path(args.scenario), check_paths=True)
+    except ScenarioValidationError as exc:
+        for field, msg in exc.errors:
+            print(f"ERROR {field}: {msg}", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scenario_json = out_dir / "scenario.json"
+    bounces_npz = out_dir / "bounces.npz"
+    cphd_path = out_dir / "phase_history.cphd"
+    sicd_path = out_dir / "image.sicd"
+    metrics_json = out_dir / "metrics.json"
+
+    t_start = time.perf_counter()
+    scenario_json.write_text(json.dumps(spec.model_dump(mode="json"), indent=2), encoding="utf-8")
+
+    # Stage 1: trajectory propagation.
+    if spec.trajectory.type in {"spaceborne_tle", "spaceborne_kepler"}:
+        platform_table = SpaceborneTrajectoryProvider().sample(spec)
+    elif spec.trajectory.type == "airborne_spline":
+        platform_table = AirborneSplineTrajectoryProvider().sample(spec)
+    else:
+        print(f"ERROR trajectory.type: unsupported {spec.trajectory.type!r}", file=sys.stderr)
+        return 1
+    t_traj = time.perf_counter()
+
+    # Stage 2: GPU PO-SBR ray tracing.
+    tracer = SionnaRTBackend(
+        max_bounces=int(args.max_bounces),
+        rays_per_lambda=float(args.rays_per_lambda),
+        max_rays=int(args.max_rays),
+        range_bin_m=float(args.range_bin_m),
+    )
+    bounces = tracer.trace(spec, platform_table)
+    hit_pos = (
+        bounces.hit_pos_enu
+        if bounces.hit_pos_enu is not None
+        else np.zeros((bounces.pulse_idx.shape[0], 3), dtype=np.float64)
+    )
+    np.savez(
+        bounces_npz,
+        pulse_idx=bounces.pulse_idx,
+        bounce_order=bounces.bounce_order,
+        delay_s=bounces.delay_s,
+        slant_range_m=bounces.slant_range_m,
+        jones=bounces.jones,
+        material_id=bounces.material_id,
+        hit_pos_enu=hit_pos,
+    )
+    t_trace = time.perf_counter()
+
+    # Stage 3: RF phase-history synthesis and NGA CPHD serialization.
+    pol = str(args.polarization or spec.antenna.polarizations[0])
+    rf_engine = RFChannelEngine(
+        num_samples=args.samples,
+        seed=int(args.seed),
+        enable_thermal_noise=not bool(args.no_thermal_noise),
+    )
+    pulses = rf_engine.synthesize(spec, platform_table, bounces, polarization=pol)  # type: ignore[arg-type]
+    write_cphd(
+        cphd_path,
+        pulses,
+        collection_id=spec.name.upper()[:24],
+        tx_pol=pol[0],
+        rx_pol=pol[1],
+    )
+    cphd_errors = validate_cphd(cphd_path)
+    if cphd_errors:
+        print(f"ERROR CPHD validation failed: {cphd_errors}", file=sys.stderr)
+        return 1
+    t_rf = time.perf_counter()
+
+    # Stage 4: FastSAR image formation, NGA SICD validation, and IPR metrics.
+    parsed = _parse_grid_and_spacing(args)
+    if parsed is None:
+        return 1
+    grid_size, pixel_spacing = parsed
+
+    imager = FastSARBackend(
+        algorithm=args.algorithm,
+        mode=args.mode,
+        backend=str(args.backend),
+        window=bool(args.window),
+        require_gpu=bool(args.require_gpu),
+    )
+    img_sicd, img_meta = imager.form_image_with_meta(
+        spec,
+        cphd_path,
+        sicd_path,
+        grid_size=grid_size,
+        pixel_spacing_m=pixel_spacing,
+    )
+    t_end = time.perf_counter()
+
+    ipr = measure_ipr(
+        img_sicd,
+        float(img_meta["row_ss_m"]),
+        float(img_meta["col_ss_m"]),
+        coherent_gain=float(img_meta["coherent_gain"]),
+        expected_rcs_dbsm=args.expected_rcs_dbsm,
+    )
+    bounce_counts = {
+        str(int(k)): int(np.sum(bounces.bounce_order == k))
+        for k in np.unique(bounces.bounce_order)
+    }
+    payload: dict[str, Any] = {
+        "scenario": spec.name,
+        "polarization": pol,
+        "artifacts": {
+            "scenario_json": str(scenario_json),
+            "bounces_npz": str(bounces_npz),
+            "phase_history_cphd": str(cphd_path),
+            "image_sicd": str(sicd_path),
+            "metrics_json": str(metrics_json),
+        },
+        "trace": {
+            "variant": tracer.variant,
+            "backend_used": tracer.backend_used,
+            "event_count": int(bounces.pulse_idx.shape[0]),
+            "bounce_counts": bounce_counts,
+        },
+        "cphd": {
+            "shape": list(pulses.data.shape),
+            "errors": cphd_errors,
+        },
+        "imaging": img_meta,
+        "ipr": ipr.to_dict(),
+        "timing_s": {
+            "trajectory": round(t_traj - t_start, 4),
+            "trace": round(t_trace - t_traj, 4),
+            "rf_cphd": round(t_rf - t_trace, 4),
+            "imaging_sicd": round(t_end - t_rf, 4),
+            "total": round(t_end - t_start, 4),
+        },
+    }
+    metrics_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def register_imaging_parsers(sub: argparse._SubParsersAction[Any]) -> None:
+    p_img = sub.add_parser("form-image", help="Form validated NGA SICD image from CPHD via FastSAR")
+    p_img.add_argument("--cphd", required=True, help="Input .cphd file path")
+    p_img.add_argument("--out", required=True, help="Output .sicd file path")
+    p_img.add_argument("--scenario", default=None, help="Optional scenario YAML/JSON file")
+    p_img.add_argument(
+        "--algorithm",
+        choices=("bp", "factorized_bp", "pfa"),
+        default=None,
+        help="Image formation algorithm override",
+    )
+    p_img.add_argument(
+        "--mode",
+        choices=("spotlight", "sliding_spotlight", "stripmap", "burst"),
+        default=None,
+        help="Collection mode metadata mapping override",
+    )
+    p_img.add_argument("--grid-rows", type=int, default=None, help="Output grid rows (range)")
+    p_img.add_argument("--grid-cols", type=int, default=None, help="Output grid cols (azimuth)")
+    p_img.add_argument("--row-ss", type=float, default=None, help="Row spacing [m]")
+    p_img.add_argument("--col-ss", type=float, default=None, help="Column spacing [m]")
+    p_img.add_argument("--window", action="store_true", help="Apply Taylor windowing")
+    p_img.add_argument("--backend", default="auto", help="FastSAR backend (auto|cuda|cpu|jax)")
+    p_img.add_argument(
+        "--require-gpu", action="store_true", help="Fail instead of falling back to CPU"
+    )
+
+    p_run = sub.add_parser("run", help="Execute full 4-stage end-to-end SAR simulation pipeline")
+    p_run.add_argument("--scenario", required=True, help="Path to scenario YAML/JSON file")
+    p_run.add_argument("--out", required=True, help="Output directory for all stage artifacts")
+    p_run.add_argument(
+        "--polarization",
+        choices=("HH", "HV", "VH", "VV"),
+        default=None,
+        help="Polarization override (defaults to first antenna polarization)",
+    )
+    p_run.add_argument("--samples", type=int, default=None, help="CPHD frequency sample count")
+    p_run.add_argument("--seed", type=int, default=0, help="Deterministic RNG seed")
+    p_run.add_argument("--max-bounces", type=int, default=5, help="Maximum ray bounce order")
+    p_run.add_argument(
+        "--rays-per-lambda", type=float, default=4.0, help="Ray spacing in rays per wavelength"
+    )
+    p_run.add_argument("--max-rays", type=int, default=250_000, help="Ray count cap per pulse")
+    p_run.add_argument(
+        "--range-bin-m", type=float, default=0.05, help="Coherent slant-range bin width [m]"
+    )
+    p_run.add_argument("--no-thermal-noise", action="store_true", help="Disable thermal noise")
+    p_run.add_argument(
+        "--algorithm",
+        choices=("bp", "factorized_bp", "pfa"),
+        default=None,
+        help="Image formation algorithm override",
+    )
+    p_run.add_argument(
+        "--mode",
+        choices=("spotlight", "sliding_spotlight", "stripmap", "burst"),
+        default=None,
+        help="Collection mode override",
+    )
+    p_run.add_argument("--grid-rows", type=int, default=None, help="Output grid rows (range)")
+    p_run.add_argument("--grid-cols", type=int, default=None, help="Output grid cols (azimuth)")
+    p_run.add_argument("--row-ss", type=float, default=None, help="Row spacing [m]")
+    p_run.add_argument("--col-ss", type=float, default=None, help="Column spacing [m]")
+    p_run.add_argument("--window", action="store_true", help="Apply Taylor windowing")
+    p_run.add_argument("--backend", default="auto", help="FastSAR backend (auto|cuda|cpu|jax)")
+    p_run.add_argument(
+        "--require-gpu", action="store_true", help="Fail instead of falling back to CPU"
+    )
+    p_run.add_argument(
+        "--expected-rcs-dbsm",
+        type=float,
+        default=None,
+        help="Optional analytical reference RCS [dBsm] for metrics.json error reporting",
+    )

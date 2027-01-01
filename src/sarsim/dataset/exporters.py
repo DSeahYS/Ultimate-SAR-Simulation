@@ -1,0 +1,211 @@
+"""COCO JSON and WebDataset ``.tar`` exporters for synthetic ATR datasets."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tarfile
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image
+
+from sarsim.dataset.generator import DatasetSampleRecord
+from sarsim.dataset.projector import mask_to_coco_polygon, mask_to_coco_rle
+
+
+def _load_binary_mask(mask_path: Path) -> np.ndarray:
+    with Image.open(mask_path) as im:
+        arr = np.asarray(im)
+    if arr.ndim == 3:
+        arr = arr[:, :, 0]
+    return (arr > 0).astype(np.uint8)
+
+
+def _add_tar_bytes(tf: tarfile.TarFile, name: str, payload: bytes) -> None:
+    info = tarfile.TarInfo(name=name)
+    info.size = len(payload)
+    info.mtime = 0
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    info.mode = 0o644
+    tf.addfile(info, io.BytesIO(payload))
+
+
+def export_coco_json(
+    records: Sequence[DatasetSampleRecord],
+    out_path: Path,
+    *,
+    categories: list[dict[str, Any]] | None = None,
+    segmentation_format: Literal["rle", "polygon"] = "rle",
+) -> Path:
+    """Export ATR sample records as a valid MS COCO JSON annotation file.
+
+    Defaults to uncompressed COCO RLE segmentation (``{'size': [H, W], 'counts': [...]}``)
+    with ``iscrowd=1``, requiring zero ``pycocotools`` dependency.
+    """
+    if segmentation_format not in {"rle", "polygon"}:
+        raise ValueError(
+            f"segmentation_format must be 'rle' or 'polygon', got {segmentation_format!r}"
+        )
+
+    if categories is None:
+        seen_cats: dict[int, str] = {}
+        for rec in records:
+            seen_cats.setdefault(int(rec.category_id), rec.label)
+        cat_list: list[dict[str, Any]] = [
+            {"id": cid, "name": name, "supercategory": "sar_target"}
+            for cid, name in sorted(seen_cats.items())
+        ]
+    else:
+        cat_list = list(categories)
+
+    images: list[dict[str, Any]] = []
+    annotations: list[dict[str, Any]] = []
+
+    for idx, rec in enumerate(records, start=1):
+        mask = _load_binary_mask(Path(rec.mask_path))
+        h, w = int(mask.shape[0]), int(mask.shape[1])
+        area_px = float(np.sum(mask > 0))
+        x0, y0, bw, bh = rec.bbox_xywh
+        bbox = [round(float(x0), 3), round(float(y0), 3), round(float(bw), 3), round(float(bh), 3)]
+        if area_px <= 0.0:
+            area_px = float(bw * bh)
+
+        if segmentation_format == "rle":
+            segmentation: Any = mask_to_coco_rle(mask)
+            iscrowd = 1
+        else:
+            segmentation = mask_to_coco_polygon(mask)
+            iscrowd = 0
+
+        images.append(
+            {
+                "id": idx,
+                "file_name": Path(rec.png_path).name,
+                "width": w,
+                "height": h,
+                "sar_metadata": {
+                    "sample_id": rec.sample_id,
+                    "split": rec.split,
+                    "azimuth_deg": rec.azimuth_deg,
+                    "depression_deg": rec.depression_deg,
+                    "pol": rec.pol,
+                    "snr_db": rec.snr_db,
+                    "freq_hz": rec.freq_hz,
+                    "bandwidth_hz": rec.bandwidth_hz,
+                    "pixel_spacing_m": list(rec.pixel_spacing_m),
+                    "algorithm": rec.algorithm,
+                    "sicd_path": rec.sicd_path,
+                    "complex_npy_path": rec.complex_npy_path,
+                    "mask_path": rec.mask_path,
+                    "peak_rc": list(rec.peak_rc),
+                    "peak_inside_bbox": rec.peak_inside_bbox,
+                    "peak_amp": rec.peak_amp,
+                    "seed": rec.seed,
+                },
+            }
+        )
+        annotations.append(
+            {
+                "id": idx,
+                "image_id": idx,
+                "category_id": int(rec.category_id),
+                "bbox": bbox,
+                "area": round(area_px, 3),
+                "segmentation": segmentation,
+                "iscrowd": iscrowd,
+                "attributes": {
+                    "label": rec.label,
+                    "split": rec.split,
+                    "azimuth_deg": rec.azimuth_deg,
+                    "depression_deg": rec.depression_deg,
+                    "pol": rec.pol,
+                    "snr_db": rec.snr_db,
+                    "peak_inside_bbox": rec.peak_inside_bbox,
+                    "peak_rc": list(rec.peak_rc),
+                },
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "info": {
+            "description": "Ultimate SAR Simulator synthetic ATR dataset",
+            "version": "1.0",
+            "year": 2026,
+            "contributor": "sarsim",
+            "date_created": datetime.now(UTC).isoformat(),
+        },
+        "licenses": [
+            {
+                "id": 1,
+                "name": "Synthetic data generated by sarsim (Apache-2.0 / MIT)",
+                "url": "",
+            }
+        ],
+        "images": images,
+        "annotations": annotations,
+        "categories": cat_list,
+    }
+
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def export_webdataset_tar(
+    records: Sequence[DatasetSampleRecord],
+    out_tar_path: Path,
+    *,
+    shard_prefix: str = "sarsim",
+) -> Path:
+    """Export ATR records into a reproducible WebDataset ``.tar`` shard.
+
+    Each sample writes 4 archive members keyed by ``sample_id``:
+    - ``<sample_id>.npy`` (``complex64`` image array)
+    - ``<sample_id>.png`` (uint8 dB magnitude preview)
+    - ``<sample_id>.mask.png`` (uint8 binary segmentation mask)
+    - ``<sample_id>.json`` (full radar + annotation metadata)
+    """
+    raw_target = Path(out_tar_path)
+    tar_path = (
+        raw_target
+        if raw_target.suffix.lower() == ".tar"
+        else raw_target / f"{shard_prefix}-000000.tar"
+    )
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tar_path.with_suffix(tar_path.suffix + ".tmp")
+
+    with tarfile.open(tmp, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for rec in records:
+            arr = np.load(rec.complex_npy_path, allow_pickle=False).astype(np.complex64)
+            npy_buf = io.BytesIO()
+            np.save(npy_buf, arr, allow_pickle=False)
+            _add_tar_bytes(tf, f"{rec.sample_id}.npy", npy_buf.getvalue())
+
+            png_bytes = Path(rec.png_path).read_bytes()
+            _add_tar_bytes(tf, f"{rec.sample_id}.png", png_bytes)
+
+            mask_bytes = Path(rec.mask_path).read_bytes()
+            _add_tar_bytes(tf, f"{rec.sample_id}.mask.png", mask_bytes)
+
+            meta_bytes = json.dumps(rec.to_dict(), indent=2).encode("utf-8")
+            _add_tar_bytes(tf, f"{rec.sample_id}.json", meta_bytes)
+
+    os.replace(tmp, tar_path)
+    return tar_path
+
+
+__all__ = [
+    "export_coco_json",
+    "export_webdataset_tar",
+]

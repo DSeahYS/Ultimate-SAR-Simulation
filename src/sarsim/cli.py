@@ -10,6 +10,7 @@ from sarsim.commands import (
     cmd_benchmark_rcs,
     cmd_doctor,
     cmd_form_image,
+    cmd_generate_dataset,
     cmd_generate_trajectory,
     cmd_prepare_scene,
     cmd_process_stack,
@@ -20,6 +21,7 @@ from sarsim.commands import (
     cmd_trace,
     cmd_validate_scenario,
     register_bus_parsers,
+    register_dataset_parsers,
     register_doctor_parser,
     register_imaging_parsers,
     register_physics_parsers,
@@ -49,6 +51,7 @@ _DISPATCH: dict[str, Callable[[argparse.Namespace], int]] = {
     "autofocus": cmd_autofocus,
     "quality": cmd_quality,
     "run": cmd_run,
+    "generate-dataset": cmd_generate_dataset,
 }
 
 __all__ = [
@@ -73,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_physics_parsers(sub)
     register_rf_parsers(sub)
     register_imaging_parsers(sub)
+    register_dataset_parsers(sub)
     return parser
 
 

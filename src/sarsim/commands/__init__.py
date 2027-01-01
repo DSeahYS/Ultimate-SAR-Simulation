@@ -1,6 +1,7 @@
 """CLI subcommand handlers for ``sarsim``."""
 
 from sarsim.commands.bus import cmd_roundtrip_bus, cmd_validate_scenario, register_bus_parsers
+from sarsim.commands.dataset import cmd_generate_dataset, register_dataset_parsers
 from sarsim.commands.doctor import OPTIONAL_BACKENDS, cmd_doctor, register_doctor_parser
 from sarsim.commands.imaging import (
     cmd_autofocus,
@@ -24,6 +25,7 @@ __all__ = [
     "cmd_benchmark_rcs",
     "cmd_doctor",
     "cmd_form_image",
+    "cmd_generate_dataset",
     "cmd_generate_trajectory",
     "cmd_prepare_scene",
     "cmd_process_stack",
@@ -34,6 +36,7 @@ __all__ = [
     "cmd_trace",
     "cmd_validate_scenario",
     "register_bus_parsers",
+    "register_dataset_parsers",
     "register_doctor_parser",
     "register_imaging_parsers",
     "register_physics_parsers",

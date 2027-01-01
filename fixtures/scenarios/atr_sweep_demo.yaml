@@ -1,0 +1,37 @@
+name: atr_sweep_demo
+targets:
+  - label: trihedral_1m
+    category_id: 1
+    mesh_path: ../benchmarks/trihedral_1m.obj
+    material_id: pec
+  - label: dihedral_1m
+    category_id: 2
+    mesh_path: ../benchmarks/dihedral_1m.obj
+    material_id: pec
+azimuths_deg: [35.0, 55.0]
+depressions_deg: [20.0, 35.0]
+polarizations: [HH]
+snr_db_levels: [null]
+seed: 42
+grid_size: [128, 128]
+pixel_spacing_m: [0.1, 0.1]
+algorithm: bp
+mode: spotlight
+center_freq_hz: 10.0e9
+bandwidth_hz: 400.0e6
+slant_range_m: 2000.0
+aperture_deg: 3.0
+pulse_count: 64
+num_samples: 128
+prf_hz: 64.0
+max_bounces: 5
+rays_per_lambda: 3.0
+max_rays: 120000
+range_bin_m: 0.05
+enable_thermal_noise: false
+window: false
+backend: auto
+pad_px: 2.0
+db_range: 45.0
+split_ratios: [0.7, 0.15, 0.15]
+origin_llh: [37.0, -122.0, 0.0]

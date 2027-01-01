@@ -26,6 +26,9 @@ runs/
 *.png
 *.mp4
 !fixtures/**
+!docs/assets/
+!docs/assets/**
+!docs/assets/**/*.png
 
 # OS / editor
 .DS_Store

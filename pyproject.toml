@@ -16,6 +16,9 @@ dependencies = [
     "scipy",
     "matplotlib",
     "pyyaml",
+    "skyfield",
+    "trimesh",
+    "tifffile",
 ]
 
 [project.optional-dependencies]
@@ -47,7 +50,7 @@ mypy_path = "src"
 packages = ["sarsim"]
 
 [[tool.mypy.overrides]]
-module = ["sarkit.*", "sarpy.*", "scipy.*", "lxml.*"]
+module = ["sarkit.*", "sarpy.*", "scipy.*", "lxml.*", "skyfield.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

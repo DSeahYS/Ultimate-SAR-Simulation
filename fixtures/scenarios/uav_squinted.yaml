@@ -1,0 +1,73 @@
+name: uav_squinted
+trajectory:
+  type: airborne_spline
+  epoch: '2026-01-01T12:00:00Z'
+  waypoints:
+  - time_s: 0.0
+    position_ecef_m:
+    - -2703452.0407
+    - -4325981.5121
+    - 3817384.6029
+  - time_s: 2.0
+    position_ecef_m:
+    - -2703361.4631
+    - -4326057.0926
+    - 3817363.2412
+  - time_s: 4.0
+    position_ecef_m:
+    - -2703262.9434
+    - -4326125.0294
+    - 3817356.067
+  - time_s: 6.0
+    position_ecef_m:
+    - -2703158.694
+    - -4326183.7968
+    - 3817363.2412
+  - time_s: 8.0
+    position_ecef_m:
+    - -2703051.0561
+    - -4326232.075
+    - 3817384.6029
+  pulse_count: 256
+  prf_hz: 50.0
+waveform:
+  type: lfm
+  center_freq_hz: 9600000000.0
+  bandwidth_hz: 300000000.0
+  pulse_duration_s: 1.0e-05
+  prf_hz: 50.0
+  sample_rate_hz: 400000000.0
+antenna:
+  gain_db: 20.0
+  beamwidth_az_deg: 10.0
+  beamwidth_el_deg: 20.0
+  polarizations:
+  - HH
+rf:
+  noise_figure_db: 4.0
+  temp_k: 290.0
+  phase_noise:
+    enabled: false
+    dbc_hz_1khz: -90.0
+    corner_hz: 10000.0
+  rfi_tones: []
+scene:
+  assets:
+  - path: ../scenes/flat_ground.obj
+    material_id: dry_soil
+    transform:
+      translation_m:
+      - 0.0
+      - 0.0
+      - 0.0
+  dem_path: ../scenes/dem_sample.tif
+  materials: {}
+processing:
+  mode: spotlight
+  algorithm: bp
+  grid_size:
+  - 256
+  - 256
+  pixel_spacing_m:
+  - 0.25
+  - 0.25

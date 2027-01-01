@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sarsim"
+version = "0.1.0"
+description = "Modular Synthetic Aperture Radar simulator standardized on NGA CPHD and SICD formats"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "sarkit",
+    "sarpy",
+    "pydantic>=2",
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+    "mypy",
+    "types-PyYAML",
+]
+
+[project.scripts]
+sarsim = "sarsim.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sarsim"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["sarsim"]
+
+[[tool.mypy.overrides]]
+module = ["sarkit.*", "sarpy.*", "scipy.*", "lxml.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["sarsim.io.cphd_bus", "sarsim.io.sicd_bus"]
+disallow_untyped_calls = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,13 +1,13 @@
 :root {
-  --bg-void: #05080f;
-  --bg-surface: #0b111c;
-  --bg-surface-elevated: #101828;
-  --bg-input: #070c14;
-  --border-subtle: rgba(148, 163, 184, 0.14);
+  --bg-void: #000000;
+  --bg-surface: #000000;
+  --bg-surface-elevated: #050505;
+  --bg-input: #000000;
+  --border-subtle: rgba(255, 255, 255, 0.10);
   --border-strong: rgba(56, 189, 248, 0.35);
-  --text-primary: #e2e8f0;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
   --accent-cyan: #22d3ee;
   --accent-cyan-dim: rgba(34, 211, 238, 0.14);
   --accent-amber: #f59e0b;
@@ -55,12 +55,7 @@ body,
   flex-direction: column;
   height: 100vh;
   width: 100vw;
-  background:
-    radial-gradient(circle at 52% 45%, rgba(14, 116, 144, 0.11), transparent 52%),
-    linear-gradient(to right, rgba(148, 163, 184, 0.025) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(148, 163, 184, 0.025) 1px, transparent 1px),
-    var(--bg-void);
-  background-size: 100% 100%, 32px 32px, 32px 32px, 100% 100%;
+  background: var(--bg-void);
 }
 
 /* Top bar */
@@ -71,7 +66,7 @@ body,
   align-items: center;
   justify-content: space-between;
   padding: 0 14px;
-  background: rgba(8, 13, 23, 0.92);
+  background: rgba(0, 0, 0, 0.96);
   border-bottom: 1px solid var(--border-subtle);
   backdrop-filter: blur(8px);
 }
@@ -92,7 +87,7 @@ body,
   font-size: 14px;
   font-weight: 700;
   letter-spacing: 0.14em;
-  color: #f8fafc;
+  color: #f4f4f5;
 }
 
 .brand-sub {
@@ -116,7 +111,7 @@ body,
   padding: 3px 8px;
   border-radius: 4px;
   border: 1px solid var(--border-subtle);
-  background: rgba(15, 23, 42, 0.72);
+  background: #040404;
   color: var(--text-secondary);
   font-size: 11px;
   font-family: var(--font-mono);
@@ -158,11 +153,11 @@ body,
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  background: rgba(11, 17, 28, 0.92);
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   overflow: hidden;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  box-shadow: none;
 }
 
 .panel-header {
@@ -171,7 +166,7 @@ body,
   justify-content: space-between;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: rgba(15, 23, 42, 0.6);
+  background: #040404;
   flex-shrink: 0;
 }
 
@@ -289,7 +284,7 @@ body,
 
 .algo-pill:hover {
   color: var(--text-primary);
-  background: rgba(148, 163, 184, 0.08);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .algo-pill.active {
@@ -379,7 +374,7 @@ body,
 .normalized-pre {
   margin: 4px 0 0;
   padding: 6px 8px;
-  background: rgba(3, 7, 14, 0.72);
+  background: #000000;
   border: 1px solid rgba(16, 185, 129, 0.22);
   border-radius: 3px;
   color: #a7f3d0;
@@ -482,7 +477,7 @@ body,
   flex: 1;
   min-height: 0;
   width: 100%;
-  background: #04070d;
+  background: #000000;
   overflow: hidden;
 }
 
@@ -526,8 +521,8 @@ body,
 }
 
 .hud-pill {
-  background: rgba(6, 11, 20, 0.8);
-  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(0, 0, 0, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 4px;
   padding: 4px 8px;
   font-family: var(--font-mono);
@@ -540,8 +535,8 @@ body,
 }
 
 .hud-btn {
-  background: rgba(6, 11, 20, 0.84);
-  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(0, 0, 0, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 4px;
   padding: 4px 8px;
   font-family: var(--font-mono);
@@ -560,7 +555,7 @@ body,
   position: relative;
   height: 290px;
   flex-shrink: 0;
-  background: #04070d;
+  background: #000000;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
   overflow: hidden;
@@ -626,11 +621,11 @@ body,
   left: 7px;
   font-family: var(--font-mono);
   font-size: 10px;
-  color: #cbd5e1;
-  background: rgba(5, 8, 15, 0.78);
+  color: #e4e4e7;
+  background: rgba(0, 0, 0, 0.85);
   padding: 2px 6px;
   border-radius: 3px;
-  border: 1px solid rgba(148, 163, 184, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .cmap-btn {
@@ -639,7 +634,7 @@ body,
   font-size: 10px;
   border-radius: 3px;
   border: 1px solid var(--border-subtle);
-  background: rgba(5, 8, 15, 0.8);
+  background: rgba(0, 0, 0, 0.88);
   color: var(--text-secondary);
   cursor: pointer;
 }
@@ -706,7 +701,7 @@ body,
 }
 
 .range-chart-box {
-  background: #060a12;
+  background: #000000;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
   padding: 6px 6px 4px;
@@ -744,7 +739,7 @@ body,
   font-family: var(--font-mono);
   font-size: 13px;
   font-weight: 700;
-  color: #f8fafc;
+  color: #f4f4f5;
 }
 
 .metric-unit {

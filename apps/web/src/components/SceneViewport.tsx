@@ -105,14 +105,14 @@ export function SceneViewport({
     }
 
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setClearColor(0x04070d, 1);
+    renderer.setClearColor(0x000000, 1);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
     host.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.fog = new THREE.FogExp2(0x04070d, 0.022);
+    scene.fog = new THREE.FogExp2(0x000000, 0.022);
 
     const width = Math.max(host.clientWidth, 1);
     const height = Math.max(host.clientHeight, 1);
@@ -134,17 +134,15 @@ export function SceneViewport({
 
     // Ground plane and tactical polar/cartesian grids.
     const groundGeo = new THREE.PlaneGeometry(60, 60);
-    const groundMat = new THREE.MeshStandardMaterial({
-      color: 0x060c16,
-      roughness: 0.92,
-      metalness: 0.15,
+    const groundMat = new THREE.MeshBasicMaterial({
+      color: 0x000000,
     });
     const ground = new THREE.Mesh(groundGeo, groundMat);
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = -0.015;
     scene.add(ground);
 
-    const grid = new THREE.GridHelper(24, 24, 0x164e63, 0x0f1f33);
+    const grid = new THREE.GridHelper(24, 24, 0x164e63, 0x0c0c0e);
     grid.position.y = -0.01;
     scene.add(grid);
 
@@ -191,7 +189,7 @@ export function SceneViewport({
 
     // Studio aerospace lighting.
     scene.add(new THREE.AmbientLight(0x94a3b8, 0.45));
-    scene.add(new THREE.HemisphereLight(0x38bdf8, 0x0f172a, 0.95));
+    scene.add(new THREE.HemisphereLight(0x38bdf8, 0x000000, 0.95));
 
     const keyLight = new THREE.DirectionalLight(0xe0f2fe, 2.1);
     keyLight.position.set(8, 12, 9);
@@ -437,12 +435,12 @@ export function SceneViewport({
         <div className="viewport-hud-tl">
           <div className="hud-pill">
             <span>SCENARIO</span>
-            <strong style={{ color: "#f8fafc" }}>{scenarioName || "—"}</strong>
+            <strong style={{ color: "#f4f4f5" }}>{scenarioName || "—"}</strong>
           </div>
           <div className="hud-pill">
             <span>SQUINT</span>
             <strong style={{ color: "#22d3ee" }}>{squintDeg.toFixed(2)}°</strong>
-            <span style={{ color: "#64748b" }}>|</span>
+            <span style={{ color: "#71717a" }}>|</span>
             <span>RANGE</span>
             <strong style={{ color: "#f59e0b" }}>{slantRangeM > 0 ? `${(slantRangeM / 1000).toFixed(2)} km` : "—"}</strong>
           </div>
@@ -471,7 +469,7 @@ export function SceneViewport({
             <span style={{ color: "#f43f5e" }}>E</span>
             <span style={{ color: "#10b981" }}>U</span>
             <span style={{ color: "#38bdf8" }}>N</span>
-            <span style={{ color: "#64748b" }}>|</span>
+            <span style={{ color: "#71717a" }}>|</span>
             <span style={{ color: "#22d3ee" }}>━ Flight</span>
             <span style={{ color: "#f59e0b" }}>━ LOS</span>
           </div>

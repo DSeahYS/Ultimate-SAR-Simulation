@@ -180,7 +180,7 @@ export function SicdViewer({ runId, runStatus, bounceLayers }: SicdViewerProps) 
             </>
           ) : (
             <div className="sicd-placeholder">
-              <div className="mono" style={{ fontSize: 11, color: "#94a3b8" }}>
+              <div className="mono" style={{ fontSize: 11, color: "#a1a1aa" }}>
                 {runStatus && runStatus.state !== "error" && runStatus.state !== "done"
                   ? `FORMING IMAGE · ${runStatus.state.toUpperCase()}…`
                   : "AWAITING SIMULATION RUN"}
@@ -246,13 +246,13 @@ export function SicdViewer({ runId, runStatus, bounceLayers }: SicdViewerProps) 
                         x2={chartData.width - chartData.padR}
                         y1={y}
                         y2={y}
-                        stroke="rgba(148,163,184,0.16)"
+                        stroke="rgba(255,255,255,0.08)"
                         strokeDasharray="3,3"
                       />
                       <text
                         x={chartData.padL - 4}
                         y={y + 3}
-                        fill="#64748b"
+                        fill="#71717a"
                         fontSize="8.5"
                         fontFamily="JetBrains Mono, monospace"
                         textAnchor="end"
@@ -271,7 +271,7 @@ export function SicdViewer({ runId, runStatus, bounceLayers }: SicdViewerProps) 
                 <text
                   x={chartData.padL}
                   y={chartData.height - 4}
-                  fill="#64748b"
+                  fill="#71717a"
                   fontSize="8.5"
                   fontFamily="JetBrains Mono, monospace"
                 >
@@ -280,7 +280,7 @@ export function SicdViewer({ runId, runStatus, bounceLayers }: SicdViewerProps) 
                 <text
                   x={chartData.padL + chartData.plotW / 2}
                   y={chartData.height - 4}
-                  fill="#94a3b8"
+                  fill="#a1a1aa"
                   fontSize="8.5"
                   fontFamily="JetBrains Mono, monospace"
                   textAnchor="middle"
@@ -290,7 +290,7 @@ export function SicdViewer({ runId, runStatus, bounceLayers }: SicdViewerProps) 
                 <text
                   x={chartData.width - chartData.padR}
                   y={chartData.height - 4}
-                  fill="#64748b"
+                  fill="#71717a"
                   fontSize="8.5"
                   fontFamily="JetBrains Mono, monospace"
                   textAnchor="end"
@@ -301,7 +301,7 @@ export function SicdViewer({ runId, runStatus, bounceLayers }: SicdViewerProps) 
             ) : (
               <div
                 className="mono"
-                style={{ height: 112, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: "#64748b" }}
+                style={{ height: 112, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: "#71717a" }}
               >
                 Bounce-order range profile renders after run completion
               </div>
@@ -343,7 +343,7 @@ export function SicdViewer({ runId, runStatus, bounceLayers }: SicdViewerProps) 
                 <span className="metric-unit">dB</span>
               </div>
               {ipr && (
-                <div className="metric-sub" style={{ color: "#94a3b8" }}>
+                <div className="metric-sub" style={{ color: "#a1a1aa" }}>
                   R {fmt2(ipr.pslr_range_db)} · A {fmt2(ipr.pslr_az_db)}
                 </div>
               )}

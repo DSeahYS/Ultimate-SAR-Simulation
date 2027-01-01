@@ -316,7 +316,7 @@ export function ScenarioForm({
         <div className="section-divider">
           <div className="section-label">
             <span>Pipeline Stage</span>
-            <span className="mono" style={{ color: runStatus?.state === "done" ? "#6ee7b7" : "#94a3b8" }}>
+            <span className="mono" style={{ color: runStatus?.state === "done" ? "#6ee7b7" : "#a1a1aa" }}>
               {runStatus ? `${runStatus.state.toUpperCase()} · ${runStatus.elapsed_s.toFixed(2)}s` : "IDLE"}
             </span>
           </div>

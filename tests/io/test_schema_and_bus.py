@@ -238,6 +238,8 @@ def test_doctor_cli(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "sarkit:" in out
     assert "sarpy:" in out
-    assert "sionna.rt: NOT_INSTALLED" in out
+    assert "sionna.rt:" in out
+    assert "mitsuba:" in out
+    assert "drjit:" in out
     assert "fastsar: NOT_INSTALLED" in out
     assert "isce3: NOT_INSTALLED" in out

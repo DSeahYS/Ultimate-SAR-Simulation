@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 import platform
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ import sarkit.wgs84 as wgs84
 from sarpy.io.complex.converter import open_complex
 from sarpy.io.phase_history.converter import open_phase_history
 
-from sarsim.contracts.types import ComplexPulseMatrix
+from sarsim.contracts.types import ComplexPulseMatrix, PlatformStateTable
 from sarsim.io.cphd_bus import read_cphd, validate_cphd, write_cphd
 from sarsim.io.sicd_bus import read_sicd, validate_sicd, write_sicd
 from sarsim.scene.loader import (
@@ -32,7 +33,7 @@ from sarsim.trajectory._frames import ecef_to_geodetic
 from sarsim.trajectory.airborne import AirborneSplineTrajectoryProvider
 from sarsim.trajectory.spaceborne import SpaceborneTrajectoryProvider
 
-OPTIONAL_BACKENDS = ("sionna.rt", "fastsar", "isce3")
+OPTIONAL_BACKENDS = ("sionna.rt", "mitsuba", "drjit", "fastsar", "isce3")
 
 
 def _probe_module(module_name: str) -> str:
@@ -58,6 +59,25 @@ def _probe_gpu() -> str:
     return proc.stdout.strip() or "UNKNOWN"
 
 
+def _probe_drjit_cuda() -> str:
+    try:
+        import drjit as dr
+    except ImportError:
+        return "NOT_INSTALLED"
+    if dr.has_backend(dr.JitBackend.CUDA):
+        return "AVAILABLE"
+    return "UNAVAILABLE"
+
+
+def _probe_optix() -> str:
+    try:
+        from sarsim.physics.optix_probe import has_functional_optix
+    except ImportError:
+        return "NOT_INSTALLED"
+    ok, detail = has_functional_optix()
+    return f"AVAILABLE ({detail})" if ok else f"UNAVAILABLE ({detail})"
+
+
 def _cmd_doctor() -> int:
     print(f"python: {platform.python_version()} ({sys.executable})")
     print(f"gpu: {_probe_gpu()}")
@@ -65,6 +85,8 @@ def _cmd_doctor() -> int:
         print(f"{pkg}: {_probe_module(pkg)}")
     for opt in OPTIONAL_BACKENDS:
         print(f"{opt}: {_probe_module(opt)}")
+    print(f"drjit_cuda: {_probe_drjit_cuda()}")
+    print(f"optix: {_probe_optix()}")
     return 0
 
 
@@ -284,6 +306,178 @@ def _cmd_prepare_scene(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_trace(args: argparse.Namespace) -> int:
+    from sarsim.physics.sionna_backend import SionnaRTBackend
+
+    try:
+        spec = load_scenario(Path(args.scenario), check_paths=True)
+    except ScenarioValidationError as exc:
+        for field, msg in exc.errors:
+            print(f"ERROR {field}: {msg}", file=sys.stderr)
+        return 1
+
+    if args.trajectory is not None:
+        npz = np.load(Path(args.trajectory))
+        platform_table = PlatformStateTable(
+            timestamps_s=np.asarray(npz["timestamps_s"], dtype=np.float64),
+            arp_pos_ecef=np.asarray(npz["arp_pos_ecef"], dtype=np.float64),
+            arp_vel_ecef=np.asarray(npz["arp_vel_ecef"], dtype=np.float64),
+            attitude_quat=np.asarray(npz["attitude_quat"], dtype=np.float64),
+            aim_point_ecef=np.asarray(npz["aim_point_ecef"], dtype=np.float64),
+        )
+    elif spec.trajectory.type in {"spaceborne_tle", "spaceborne_kepler"}:
+        platform_table = SpaceborneTrajectoryProvider().sample(spec)
+    elif spec.trajectory.type == "airborne_spline":
+        platform_table = AirborneSplineTrajectoryProvider().sample(spec)
+    else:
+        print(f"ERROR trajectory.type: unsupported {spec.trajectory.type!r}", file=sys.stderr)
+        return 1
+
+    t0 = time.perf_counter()
+    backend = SionnaRTBackend(
+        max_bounces=args.max_bounces,
+        rays_per_lambda=args.rays_per_lambda,
+        max_rays=args.max_rays,
+        range_bin_m=args.range_bin_m,
+    )
+    bounces = backend.trace(spec, platform_table)
+    elapsed_s = time.perf_counter() - t0
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    hit_pos = (
+        bounces.hit_pos_enu
+        if bounces.hit_pos_enu is not None
+        else np.zeros((bounces.pulse_idx.shape[0], 3), dtype=np.float64)
+    )
+    np.savez(
+        out_path,
+        pulse_idx=bounces.pulse_idx,
+        bounce_order=bounces.bounce_order,
+        delay_s=bounces.delay_s,
+        slant_range_m=bounces.slant_range_m,
+        jones=bounces.jones,
+        material_id=bounces.material_id,
+        hit_pos_enu=hit_pos,
+    )
+    bounce_counts = {
+        str(int(k)): int(np.sum(bounces.bounce_order == k))
+        for k in np.unique(bounces.bounce_order)
+    }
+    n_pulses = int(platform_table.timestamps_s.shape[0])
+    summary = {
+        "out": str(out_path),
+        "variant": backend.variant,
+        "backend_used": backend.backend_used,
+        "pulse_count": n_pulses,
+        "event_count": int(bounces.pulse_idx.shape[0]),
+        "bounce_counts": bounce_counts,
+        "elapsed_s": round(elapsed_s, 4),
+        "pulses_per_s": round(n_pulses / max(elapsed_s, 1.0e-9), 2),
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def _cmd_benchmark_rcs(args: argparse.Namespace) -> int:
+    from sarsim.physics.analytical import (
+        C0,
+        dihedral_rcs_m2,
+        flat_plate_rcs_m2,
+        rcs_to_dbsm,
+        trihedral_rcs_m2,
+    )
+    from sarsim.physics.sionna_backend import (
+        SionnaRTBackend,
+        build_triangle_set_from_mesh,
+        coherent_jones_sum,
+    )
+
+    freq_hz = float(args.freq_ghz) * 1.0e9
+    wl = C0 / freq_hz
+    pec = get_material("pec")
+    bench_dir = Path(__file__).resolve().parents[2] / "fixtures" / "benchmarks"
+    targets = ["flat_plate", "dihedral", "trihedral"] if args.target == "all" else [args.target]
+
+    backend = SionnaRTBackend(
+        max_bounces=3,
+        rays_per_lambda=args.rays_per_lambda,
+        max_rays=args.max_rays,
+        range_bin_m=0.05,
+    )
+    specs: dict[str, tuple[str, np.ndarray, np.ndarray, int, float, float]] = {
+        "flat_plate": (
+            "flat_plate_1m.obj",
+            np.array([0.0, 0.0, 1.0], dtype=np.float64),
+            np.zeros(3, dtype=np.float64),
+            1,
+            flat_plate_rcs_m2(1.0, 1.0, wl),
+            1.5,
+        ),
+        "dihedral": (
+            "dihedral_1m.obj",
+            np.array([1.0, 1.0, 0.0], dtype=np.float64) / math.sqrt(2.0),
+            np.array([0.25, 0.25, 0.0], dtype=np.float64),
+            2,
+            dihedral_rcs_m2(1.0, 1.0, wl),
+            2.5,
+        ),
+        "trihedral": (
+            "trihedral_1m.obj",
+            np.array([1.0, 1.0, 1.0], dtype=np.float64) / math.sqrt(3.0),
+            np.array([0.25, 0.25, 0.25], dtype=np.float64),
+            3,
+            trihedral_rcs_m2(1.0, wl),
+            2.5,
+        ),
+    }
+
+    results: dict[str, Any] = {}
+    all_ok = True
+    for name in targets:
+        fname, u_hat, center, order, th_m2, tol_db = specs[name]
+        mesh = load_scene_mesh(bench_dir / fname)
+        scene = build_triangle_set_from_mesh(mesh.vertices, mesh.faces, pec)
+        t0 = time.perf_counter()
+        bounces = backend.trace_local_scene(
+            scene=scene,
+            arp_enu=(1000.0 * u_hat + center)[np.newaxis, :],
+            freq_hz=freq_hz,
+            scene_center=center,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        s_mat = coherent_jones_sum(bounces, freq_hz, pulse_idx=0, bounce_order=order)
+        meas_hh = rcs_to_dbsm(float(abs(s_mat[0, 0]) ** 2))
+        meas_vv = rcs_to_dbsm(float(abs(s_mat[1, 1]) ** 2))
+        th_dbsm = rcs_to_dbsm(th_m2)
+        err_hh = meas_hh - th_dbsm
+        err_vv = meas_vv - th_dbsm
+        ok = abs(err_hh) <= tol_db and abs(err_vv) <= tol_db
+        all_ok = all_ok and ok
+        results[name] = {
+            "bounce_order": order,
+            "analytical_dbsm": round(th_dbsm, 3),
+            "measured_hh_dbsm": round(meas_hh, 3),
+            "measured_vv_dbsm": round(meas_vv, 3),
+            "error_hh_db": round(err_hh, 3),
+            "error_vv_db": round(err_vv, 3),
+            "tolerance_db": tol_db,
+            "elapsed_ms": round(elapsed_ms, 2),
+            "pass": ok,
+        }
+
+    payload = {
+        "variant": backend.variant,
+        "backend_used": backend.backend_used,
+        "freq_ghz": float(args.freq_ghz),
+        "rays_per_lambda": float(args.rays_per_lambda),
+        "targets": results,
+        "all_pass": all_ok,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0 if all_ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sarsim", description="Ultimate SAR Simulator CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -321,6 +515,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Fallback DEM grid spacing in meters when GeoTIFF lacks scale tags",
     )
+
+    p_trace = sub.add_parser("trace", help="Run GPU PO-SBR ray tracing on a scenario")
+    p_trace.add_argument("--scenario", required=True, help="Path to scenario YAML/JSON file")
+    p_trace.add_argument("--out", required=True, help="Output .npz path for BounceEventTable")
+    p_trace.add_argument(
+        "--trajectory",
+        default=None,
+        help="Optional precomputed trajectory .npz from generate-trajectory",
+    )
+    p_trace.add_argument("--max-bounces", type=int, default=5, help="Maximum ray bounce order")
+    p_trace.add_argument(
+        "--rays-per-lambda", type=float, default=4.0, help="Ray spacing in rays per wavelength"
+    )
+    p_trace.add_argument("--max-rays", type=int, default=250_000, help="Ray count cap per pulse")
+    p_trace.add_argument(
+        "--range-bin-m", type=float, default=0.05, help="Coherent slant-range bin width [m]"
+    )
+
+    p_bench = sub.add_parser("benchmark-rcs", help="Run canonical 1 m analytical RCS benchmarks")
+    p_bench.add_argument(
+        "--target",
+        choices=("flat_plate", "dihedral", "trihedral", "all"),
+        default="all",
+        help="Benchmark target selector",
+    )
+    p_bench.add_argument("--freq-ghz", type=float, default=10.0, help="Carrier frequency [GHz]")
+    p_bench.add_argument(
+        "--rays-per-lambda", type=float, default=5.0, help="Ray spacing in rays per wavelength"
+    )
+    p_bench.add_argument("--max-rays", type=int, default=250_000, help="Ray count cap per pulse")
     return parser
 
 
@@ -337,6 +561,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_generate_trajectory(args)
     if args.command == "prepare-scene":
         return _cmd_prepare_scene(args)
+    if args.command == "trace":
+        return _cmd_trace(args)
+    if args.command == "benchmark-rcs":
+        return _cmd_benchmark_rcs(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

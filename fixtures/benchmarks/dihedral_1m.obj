@@ -1,0 +1,11 @@
+# 1 m x 1 m right-angle PEC dihedral (crease along Z at x=0,y=0; boresight (1,1,0)/sqrt(2))
+v 0.0 0.0 -0.5
+v 1.0 0.0 -0.5
+v 1.0 0.0 0.5
+v 0.0 0.0 0.5
+v 0.0 1.0 -0.5
+v 0.0 1.0 0.5
+f 1 3 2
+f 1 4 3
+f 1 6 4
+f 1 5 6

@@ -1,0 +1,47 @@
+name: trihedral_spotlight
+trajectory:
+  type: airborne_spline
+  epoch: "2026-01-01T00:00:00Z"
+  waypoints:
+    - time_s: 0.0
+      position_ecef_m: [-2702281.6682, -4325564.9191, 3818189.7896]
+    - time_s: 1.0
+      position_ecef_m: [-2702300.376, -4325528.1394, 3818218.0256]
+    - time_s: 2.0
+      position_ecef_m: [-2702319.0837, -4325491.3597, 3818246.2616]
+  pulse_count: 256
+  prf_hz: 128.0
+waveform:
+  type: lfm
+  center_freq_hz: 10.0e9
+  bandwidth_hz: 300.0e6
+  pulse_duration_s: 10.24e-6
+  prf_hz: 128.0
+  sample_rate_hz: 400.0e6
+antenna:
+  gain_db: 25.0
+  beamwidth_az_deg: 10.0
+  beamwidth_el_deg: 10.0
+  polarizations:
+    - HH
+    - VV
+rf:
+  noise_figure_db: 5.0
+  temp_k: 290.0
+  phase_noise:
+    enabled: false
+    dbc_hz_1khz: -95.0
+    corner_hz: 1.0e4
+  rfi_tones: []
+scene:
+  assets:
+    - path: ../benchmarks/trihedral_1m.obj
+      material_id: pec
+      transform:
+        translation_m: [0.0, 0.0, 0.0]
+  materials: {}
+processing:
+  mode: spotlight
+  algorithm: bp
+  grid_size: [256, 256]
+  pixel_spacing_m: [0.1, 0.1]

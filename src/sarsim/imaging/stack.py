@@ -19,6 +19,7 @@ from sarsim.imaging.fastsar_backend import (
     _estimate_mid_velocity_ecf,
     _resolve_backend,
     _split_pol,
+    _unit,
     compute_ground_axes,
 )
 from sarsim.imaging.metrics import measure_ipr
@@ -284,7 +285,8 @@ def run_process_stack(
         troposphere=troposphere,
     )
 
-    img = np.asarray(res["image"], dtype=np.float32)
+    img_dtype = np.complex64 if product == "coherent_sum" else np.float32
+    img = np.asarray(res["image"], dtype=img_dtype)
     if not writes_sidd:
         import tifffile
 
@@ -386,6 +388,12 @@ def run_autofocus(
     mid = n_pulses // 2
     arp_pos_mid = np.asarray(ant_ecf[mid], dtype=np.float64)
     arp_vel_mid = _estimate_mid_velocity_ecf(fs_meta, ant_ecf, tx_time)
+    if n_pulses >= 2:
+        u0 = _unit(ant_ecf[0] - scp_ecf)
+        u1 = _unit(ant_ecf[-1] - scp_ecf)
+        aperture_angle_rad = float(np.arccos(np.clip(float(np.dot(u0, u1)), -1.0, 1.0)))
+    else:
+        aperture_angle_rad = 0.0
     u_row_ecf, u_col_ecf = compute_ground_axes(scp_ecf, arp_pos_mid, arp_vel_mid)
     e1 = np.asarray(rot_ecf_to_local @ u_col_ecf, dtype=np.float64)
     e1 = e1 / float(np.linalg.norm(e1))
@@ -475,6 +483,14 @@ def run_autofocus(
         "scp_ecf": scp_ecf,
         "arp_pos_ecf": arp_pos_mid,
         "arp_vel_ecf": arp_vel_mid,
+        "u_row_ecf": u_row_ecf,
+        "u_col_ecf": u_col_ecf,
+        "arp_pos_history_ecf": ant_ecf,
+        "tx_time_s": tx_time,
+        "aperture_angle_rad": aperture_angle_rad,
+        "window": window,
+        "t_start_proc": 0.0,
+        "az_autofocus": "SV" if mode.startswith("spatially_variant") else "GLOBAL",
         "row_ss_m": row_ss,
         "col_ss_m": col_ss,
         "center_freq_hz": center_freq_hz,
@@ -574,6 +590,27 @@ def _extract_xml_text(xmltree: Any, path: str) -> str | None:
     return str(elem.text) if elem is not None and elem.text is not None else None
 
 
+def _eval_xml_poly_scp(xmltree: Any, path: str) -> float | None:
+    parts = [f"{{*}}{seg}" for seg in path.split("/")]
+    poly = xmltree.find("./" + "/".join(parts))
+    if poly is None:
+        return None
+    coefs = poly.findall("./{*}Coef")
+    if not coefs:
+        return None
+    total = 0.0
+    matched = False
+    for coef in coefs:
+        if coef.text is None:
+            continue
+        exp1 = int(coef.attrib.get("exponent1", "0"))
+        exp2 = int(coef.attrib.get("exponent2", "0"))
+        if exp1 == 0 and exp2 == 0:
+            total += float(coef.text)
+            matched = True
+    return total if matched else None
+
+
 def estimate_rgiqe(
     sicd_or_image: str | Path | NDArray[Any],
     *,
@@ -592,6 +629,8 @@ def estimate_rgiqe(
     source: str
     img: NDArray[np.complex64]
     noise_poly_db: float | None = None
+    noise_level_type = "ABSOLUTE"
+    sigma_zero_sf: float | None = None
 
     if isinstance(sicd_or_image, (str, Path)):
         sicd_path = Path(sicd_or_image)
@@ -625,9 +664,11 @@ def estimate_rgiqe(
             polarization = (
                 _extract_xml_text(xmltree, "ImageFormation/TxRcvPolarizationProc") or "H:H"
             )
-        noise_txt = _extract_xml_text(xmltree, "Radiometric/NoiseLevel/NoisePoly/Coef")
-        if noise_txt is not None:
-            noise_poly_db = float(noise_txt)
+        noise_type_txt = _extract_xml_text(xmltree, "Radiometric/NoiseLevel/NoiseLevelType")
+        if noise_type_txt is not None:
+            noise_level_type = noise_type_txt.strip().upper()
+        noise_poly_db = _eval_xml_poly_scp(xmltree, "Radiometric/NoiseLevel/NoisePoly")
+        sigma_zero_sf = _eval_xml_poly_scp(xmltree, "Radiometric/SigmaZeroSFPoly")
     else:
         arr = np.asarray(sicd_or_image, dtype=np.complex64)
         if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
@@ -672,23 +713,40 @@ def estimate_rgiqe(
         cphd_file = Path(cphd_path)
         if not cphd_file.is_file():
             raise FileNotFoundError(f"CPHD file not found: {cphd_file}")
-        _, cphd_meta = fio.read_cphd(str(cphd_file), meta=True)
+        col, cphd_meta = fio.read_cphd(str(cphd_file), meta=True)
         rad = frgiqe.Radiometry(str(cphd_file), cphd_meta, sigma0_db=sigma0_ref_db)
-        snr_linear = float(np.asarray(rad.snr(np.zeros((1, 3)), bw_area)).ravel()[0])
+        ref_pt = getattr(rad, "ref_point", None)
+        pts = (
+            np.asarray(ref_pt, dtype=np.float64).reshape(1, 3)
+            if ref_pt is not None
+            else np.zeros((1, 3), dtype=np.float64)
+        )
+        snr_linear = float(
+            np.asarray(rad.snr(pts, bw_area, samples=int(col["S"].shape[1]))).ravel()[0]
+        )
         snr_source = f"cphd:{rad.level_source}"
         notes.extend(str(n) for n in getattr(rad, "notes", []))
-    elif noise_poly_db is not None:
+    elif noise_poly_db is not None and noise_level_type == "ABSOLUTE":
         noise_power = float(10.0 ** (noise_poly_db / 10.0))
         sig_power = float(np.mean(np.abs(img.astype(np.complex128)) ** 2))
+        if sigma_zero_sf is not None and sigma_zero_sf > 0.0:
+            sig_power *= sigma_zero_sf
+            noise_power *= sigma_zero_sf
         snr_linear = max(sig_power / max(noise_power, 1.0e-30) - 1.0, 1.0e-6)
         snr_source = "sicd_radiometric"
     else:
         snr_linear = _estimate_image_snr_linear(img)
         snr_source = "image_estimated_p999_over_median"
-        notes.append(
-            "SNR estimated from image power (mean of top 0.1% pixels / median - 1) "
-            "because no Radiometric noise block or snr_db was provided."
-        )
+        if noise_poly_db is not None and noise_level_type != "ABSOLUTE":
+            notes.append(
+                f"SICD NoiseLevelType={noise_level_type!r} is not ABSOLUTE; "
+                "SNR estimated from image power (mean of top 0.1% pixels / median - 1)."
+            )
+        else:
+            notes.append(
+                "SNR estimated from image power (mean of top 0.1% pixels / median - 1) "
+                "because no Radiometric noise block or snr_db was provided."
+            )
 
     snr_db_val = float(10.0 * math.log10(max(snr_linear, 1.0e-30)))
     info_density = float(bw_area * math.log2(1.0 + max(snr_linear, 0.0)))

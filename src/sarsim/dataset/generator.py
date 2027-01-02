@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import warnings
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -25,6 +27,7 @@ from sarsim.dataset.projector import (
     project_bbox_xywh,
     rasterize_mesh_mask,
 )
+from sarsim.imaging.metrics import compute_coherent_gain
 from sarsim.physics.clutter import ClutterConfig, apply_clutter_to_image
 from sarsim.scene.loader import load_scene_mesh
 from sarsim.schema.scenario import (
@@ -435,15 +438,54 @@ def _load_manifest_records(manifest_path: Path) -> dict[str, DatasetSampleRecord
     completed: dict[str, DatasetSampleRecord] = {}
     if not manifest_path.is_file():
         return completed
-    for line in manifest_path.read_text(encoding="utf-8").splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        rec = DatasetSampleRecord.from_dict(json.loads(raw))
+    raw_lines = [
+        line.strip()
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    valid_lines: list[str] = []
+    truncated_tail = False
+    for idx, raw in enumerate(raw_lines):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            if idx == len(raw_lines) - 1:
+                warnings.warn(
+                    f"Ignoring truncated final line in {manifest_path}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                truncated_tail = True
+                break
+            raise
+        valid_lines.append(raw)
+        rec = DatasetSampleRecord.from_dict(payload)
         required = (rec.sicd_path, rec.png_path, rec.complex_npy_path, rec.mask_path)
         if all(Path(p).is_file() for p in required):
             completed[rec.sample_id] = rec
+    if truncated_tail:
+        content = ("\n".join(valid_lines) + "\n") if valid_lines else ""
+        tmp = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, manifest_path)
     return completed
+
+
+def apply_clutter_scaled(
+    image: NDArray[np.complex64] | NDArray[np.complex128],
+    clutter_cfg: ClutterConfig,
+    *,
+    coherent_gain: float,
+    row_ss_m: float,
+    col_ss_m: float,
+) -> NDArray[np.complex64]:
+    """Add clutter scaled by ``coherent_gain * sqrt(row_ss_m * col_ss_m)``."""
+    scale = float(coherent_gain) * math.sqrt(float(row_ss_m) * float(col_ss_m))
+    if scale <= 0.0 or not math.isfinite(scale):
+        raise ValueError(f"Clutter amplitude scale must be finite and > 0, got {scale}")
+    arr = np.asarray(image, dtype=np.complex64)
+    clutter = apply_clutter_to_image(np.zeros_like(arr), clutter_cfg)
+    return np.asarray(arr + (clutter * scale).astype(np.complex64), dtype=np.complex64)
 
 
 class _GpuPipelineRunner:
@@ -497,12 +539,18 @@ class _GpuPipelineRunner:
 
         tracer, imager = self._ensure_backends()
         base = self.base_scenario
+        override_fc = "center_freq_hz" in config.model_fields_set
+        override_bw = "bandwidth_hz" in config.model_fields_set
         fc = (
             float(base.waveform.center_freq_hz)
-            if base is not None
+            if base is not None and not override_fc
             else float(config.center_freq_hz)
         )
-        bw = float(base.waveform.bandwidth_hz) if base is not None else float(config.bandwidth_hz)
+        bw = (
+            float(base.waveform.bandwidth_hz)
+            if base is not None and not override_bw
+            else float(config.bandwidth_hz)
+        )
         pulse_dur = (
             float(base.waveform.pulse_duration_s)
             if base is not None
@@ -618,36 +666,73 @@ class _GpuPipelineRunner:
         if config.clutter is not None:
             clutter_kwargs = dict(config.clutter)
             clutter_kwargs.setdefault("seed", seed)
-            clutter_kwargs.setdefault(
-                "pixel_spacing_m",
-                0.5 * (float(img_meta["row_ss_m"]) + float(img_meta["col_ss_m"])),
-            )
+            row_ss_m = float(img_meta["row_ss_m"])
+            col_ss_m = float(img_meta["col_ss_m"])
+            clutter_kwargs.setdefault("pixel_spacing_m", 0.5 * (row_ss_m + col_ss_m))
             clutter_kwargs.setdefault("freq_hz", fc)
             clutter_kwargs.setdefault("incidence_deg", max(1.0, min(89.0, 90.0 - dep_deg)))
-            img_sicd = apply_clutter_to_image(img_sicd, ClutterConfig(**clutter_kwargs))
+            raw_gain = img_meta.get("coherent_gain")
+            coherent_gain = (
+                float(raw_gain)
+                if raw_gain is not None
+                else compute_coherent_gain(
+                    config.pulse_count, config.num_samples, window=bool(config.window)
+                )
+            )
+            img_sicd = apply_clutter_scaled(
+                img_sicd,
+                ClutterConfig(**clutter_kwargs),
+                coherent_gain=coherent_gain,
+                row_ss_m=row_ss_m,
+                col_ss_m=col_ss_m,
+            )
             # Rewrite SICD so on-disk complex pixels stay identical to .npy and .png.
             mid = platform.arp_pos_ecef.shape[0] // 2
-            write_sicd(
-                sicd_path,
-                img_sicd,
-                meta={
-                    "collector_name": "SARSIM",
-                    "core_name": sicd_path.stem.upper()[:24],
-                    "mode_type": str(img_meta["sicd_mode_type"]),
-                    "scp_ecf": np.asarray(img_meta["scp_ecf"], dtype=np.float64),
-                    "arp_pos_ecf": platform.arp_pos_ecef[mid],
-                    "arp_vel_ecf": platform.arp_vel_ecef[mid],
-                    "row_ss_m": float(img_meta["row_ss_m"]),
-                    "col_ss_m": float(img_meta["col_ss_m"]),
-                    "center_freq_hz": float(img_meta["center_freq_hz"]),
-                    "bandwidth_hz": float(img_meta["bandwidth_hz"]),
-                    "tx_pol": pol[0],
-                    "rx_pol": pol[1],
-                    "collect_duration_s": float(
-                        max(platform.timestamps_s[-1] - platform.timestamps_s[0], 1.0e-6)
-                    ),
-                },
-            )
+            algo = str(img_meta["algorithm"])
+            scp_ecf_arr = np.asarray(img_meta["scp_ecf"], dtype=np.float64)
+            if img_meta.get("aperture_angle_rad") is not None:
+                aperture_angle_rad = float(img_meta["aperture_angle_rad"])
+            elif platform.arp_pos_ecef.shape[0] >= 2:
+                los0 = platform.arp_pos_ecef[0] - scp_ecf_arr
+                los1 = platform.arp_pos_ecef[-1] - scp_ecf_arr
+                n0 = float(np.linalg.norm(los0))
+                n1 = float(np.linalg.norm(los1))
+                aperture_angle_rad = (
+                    float(np.arccos(np.clip(float(np.dot(los0 / n0, los1 / n1)), -1.0, 1.0)))
+                    if (n0 > 0.0 and n1 > 0.0)
+                    else 0.0
+                )
+            else:
+                aperture_angle_rad = 0.0
+            sicd_meta: dict[str, Any] = {
+                "collector_name": "SARSIM",
+                "core_name": sicd_path.stem.upper()[:24],
+                "mode_type": str(img_meta["sicd_mode_type"]),
+                "image_form_algo": "PFA" if algo == "pfa" else "OTHER",
+                "collect_start": epoch,
+                "scp_ecf": scp_ecf_arr,
+                "arp_pos_ecf": platform.arp_pos_ecef[mid],
+                "arp_vel_ecf": platform.arp_vel_ecef[mid],
+                "arp_pos_history_ecf": platform.arp_pos_ecef,
+                "tx_time_s": platform.timestamps_s,
+                "window": bool(config.window),
+                "t_start_proc": 0.0,
+                "aperture_angle_rad": aperture_angle_rad,
+                "row_ss_m": row_ss_m,
+                "col_ss_m": col_ss_m,
+                "center_freq_hz": float(img_meta["center_freq_hz"]),
+                "bandwidth_hz": float(img_meta["bandwidth_hz"]),
+                "tx_pol": pol[0],
+                "rx_pol": pol[1],
+                "collect_duration_s": float(
+                    max(platform.timestamps_s[-1] - platform.timestamps_s[0], 1.0e-6)
+                ),
+            }
+            if img_meta.get("u_row_ecf") is not None:
+                sicd_meta["u_row_ecf"] = np.asarray(img_meta["u_row_ecf"], dtype=np.float64)
+            if img_meta.get("u_col_ecf") is not None:
+                sicd_meta["u_col_ecf"] = np.asarray(img_meta["u_col_ecf"], dtype=np.float64)
+            write_sicd(sicd_path, img_sicd, meta=sicd_meta)
 
         mesh = load_scene_mesh(target.mesh_path)
         verts_enu = _apply_transform(mesh.vertices, target.transform)

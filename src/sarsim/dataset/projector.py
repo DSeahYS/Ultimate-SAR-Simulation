@@ -155,6 +155,21 @@ def _coerce_grid_meta(grid_meta: GridMetadata | Mapping[str, Any]) -> GridMetada
     return grid_meta_from_fastsar_meta(grid_meta)
 
 
+def _resolve_los(
+    meta: GridMetadata,
+    e1: FloatArray,
+    e2: FloatArray,
+    n_plane: FloatArray,
+) -> FloatArray | None:
+    del e1
+    if meta.los_vec is not None:
+        return _unit(meta.los_vec)
+    if meta.grazing_angle_deg is not None:
+        graze_rad = math.radians(float(meta.grazing_angle_deg))
+        return _unit(-math.cos(graze_rad) * e2 + math.sin(graze_rad) * n_plane)
+    return None
+
+
 def project_vertices_to_pixels(
     vertices_enu: NDArray[np.floating[Any]] | NDArray[np.integer[Any]],
     grid_meta: GridMetadata | Mapping[str, Any],
@@ -189,14 +204,9 @@ def project_vertices_to_pixels(
     if n_plane[2] < 0.0:
         n_plane = -n_plane
 
-    los: FloatArray | None = None
-    if meta.los_vec is not None:
-        los = _unit(meta.los_vec)
-        if float(np.dot(n_plane, los)) < 0.0:
-            n_plane = -n_plane
-    elif meta.grazing_angle_deg is not None:
-        graze_rad = math.radians(float(meta.grazing_angle_deg))
-        los = _unit(-math.cos(graze_rad) * e2 + math.sin(graze_rad) * n_plane)
+    los = _resolve_los(meta, e1, e2, n_plane)
+    if los is not None and float(np.dot(n_plane, los)) < 0.0:
+        n_plane = -n_plane
 
     delta = verts - center[np.newaxis, :]
 
@@ -250,10 +260,10 @@ def project_bbox_xywh(
     min_c = float(np.min(rc[:, 1]))
     max_c = float(np.max(rc[:, 1]))
 
-    x0 = max(0.0, min_c - pad)
-    y0 = max(0.0, min_r - pad)
-    x1 = min(float(n_cols), max_c + pad)
-    y1 = min(float(n_rows), max_r + pad)
+    x0 = min(float(n_cols), max(0.0, min_c - pad))
+    y0 = min(float(n_rows), max(0.0, min_r - pad))
+    x1 = min(float(n_cols), max(0.0, max_c + pad))
+    y1 = min(float(n_rows), max(0.0, max_r + pad))
     return (x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0))
 
 
@@ -277,6 +287,8 @@ def rasterize_mesh_mask(
     vertices_enu: NDArray[np.floating[Any]] | NDArray[np.integer[Any]],
     faces: NDArray[np.integer[Any]],
     grid_meta: GridMetadata | Mapping[str, Any],
+    *,
+    front_facing_only: bool = False,
 ) -> UInt8Array:
     """Rasterize projected mesh triangles into a binary ``uint8`` mask ``{0, 1}``."""
     meta = _coerce_grid_meta(grid_meta)
@@ -288,13 +300,31 @@ def rasterize_mesh_mask(
     if tris.ndim != 2 or tris.shape[1] != 3:
         raise ValueError(f"faces must have shape (F, 3), got {tris.shape}")
 
-    rc = project_vertices_to_pixels(vertices_enu, meta)
+    verts = np.asarray(vertices_enu, dtype=np.float64)
+    if verts.ndim == 1:
+        verts = verts[np.newaxis, :]
+    rc = project_vertices_to_pixels(verts, meta)
     if rc.shape[0] == 0:
         return mask
 
+    los_to_radar: FloatArray | None = None
+    if front_facing_only:
+        e1 = _unit(meta.e1)
+        e2 = _unit(meta.e2 - float(np.dot(e1, meta.e2)) * e1)
+        n_plane = _unit(np.cross(e1, e2))
+        if n_plane[2] < 0.0:
+            n_plane = -n_plane
+        los_to_radar = _resolve_los(meta, e1, e2, n_plane)
+
     eps = 1.0e-6
     for i0, i1, i2 in tris:
-        p0, p1, p2 = rc[int(i0)], rc[int(i1)], rc[int(i2)]
+        ia, ib, ic = int(i0), int(i1), int(i2)
+        if los_to_radar is not None:
+            v0, v1, v2 = verts[ia], verts[ib], verts[ic]
+            normal = np.cross(v1 - v0, v2 - v0)
+            if float(np.dot(normal, los_to_radar)) <= 0.0:
+                continue
+        p0, p1, p2 = rc[ia], rc[ib], rc[ic]
         r0 = max(0, int(math.floor(min(p0[0], p1[0], p2[0]))))
         r1 = min(n_rows - 1, int(math.ceil(max(p0[0], p1[0], p2[0]))))
         c0 = max(0, int(math.floor(min(p0[1], p1[1], p2[1]))))

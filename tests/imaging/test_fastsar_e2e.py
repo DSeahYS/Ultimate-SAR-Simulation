@@ -22,6 +22,7 @@ from sarsim.imaging import (
     require_torchsar,
     torchsar_version,
 )
+from sarsim.imaging.metrics import _measure_1d_cut
 from sarsim.io.cphd_bus import validate_cphd, write_cphd
 from sarsim.io.sicd_bus import read_sicd, validate_sicd
 from sarsim.rf.channel import C0_MPS
@@ -132,6 +133,50 @@ def test_analytical_sinc_ipr_metrics() -> None:
     )
 
 
+def test_measure_1d_cut_truncated_mainlobe_returns_nan() -> None:
+    x = np.linspace(-2.0, 2.0, 33, dtype=np.float64)
+    power = np.exp(-0.5 * x * x)
+    _w, pslr, islr, lo, hi = _measure_1d_cut(power, 16, 0.1)
+    assert lo == 0 and hi == power.shape[0] - 1
+    assert math.isnan(pslr)
+    assert math.isnan(islr)
+
+    power_left_edge = np.exp(-0.5 * np.linspace(0.0, 6.0, 64, dtype=np.float64) ** 2)
+    _w2, pslr2, islr2, lo2, _hi2 = _measure_1d_cut(power_left_edge, 0, 0.1)
+    assert lo2 == 0
+    assert math.isnan(pslr2)
+    assert math.isnan(islr2)
+
+
+def test_non_baseband_wrapped_sinc_ipr_metrics() -> None:
+    n = 128
+    ss = 0.35
+    graze = math.radians(45.0)
+    fc = 9.6e9
+    bw = 300.0e6
+    bw_r_m = (2.0 * bw / C0_MPS) * math.cos(graze)
+    bw_c_m = 1.4
+    k_ctr_r = (2.0 * fc / C0_MPS) * math.cos(graze)
+    coords = (np.arange(n, dtype=np.float64) - n // 2) * ss
+    s_r = np.sinc(bw_r_m * coords) * np.exp(-2j * math.pi * k_ctr_r * coords)
+    s_c = np.sinc(bw_c_m * coords) * np.exp(2j * math.pi * (0.48 / ss) * coords)
+    img = (100.0 * np.outer(s_r, s_c)).astype(np.complex64)
+
+    ipr = measure_ipr(
+        img,
+        ss,
+        ss,
+        expected_rc=(float(n // 2), float(n // 2)),
+        half_window=32,
+        oversample=16,
+    )
+    expected_res_r = 0.886 / bw_r_m
+    assert abs(ipr.range_res_m - expected_res_r) < 0.04
+    assert -13.8 <= ipr.pslr_range_db <= -12.7
+    assert -13.8 <= ipr.pslr_az_db <= -12.7
+    assert ipr.islr_2d_db < -6.0
+
+
 def test_torch_ops_optional_boundary() -> None:
     ok, msg = is_torchsar_available()
     assert isinstance(ok, bool)
@@ -194,6 +239,123 @@ def test_fastsar_modes_algorithms_and_sarpy_parity(tmp_path: Path) -> None:
     assert math.hypot(peaks["pfa"][0] - peaks["bp"][0], peaks["pfa"][1] - peaks["bp"][1]) < 0.25
     assert abs(peaks["pfa"][2] - peaks["bp"][2]) < 0.5
     assert abs(peaks["factorized_bp"][2] - peaks["bp"][2]) < 0.5
+
+    # Odd grid_size: bp shifts center so SCPPixel=(64, 64) lands at the target origin.
+    for algo in ("bp", "factorized_bp", "pfa"):
+        sicd_odd = tmp_path / f"spot_odd_{algo}.sicd"
+        img_odd, meta_odd = imager.form_image_with_meta(
+            scenario,
+            cphd_spot,
+            sicd_odd,
+            algorithm=algo,  # type: ignore[arg-type]
+            mode="spotlight",
+            grid_size=(129, 129),
+            pixel_spacing_m=(0.25, 0.25),
+        )
+        assert validate_sicd(sicd_odd) == []
+        assert img_odd.shape == (129, 129)
+        if algo == "bp":
+            ipr_odd = measure_ipr(
+                img_odd,
+                0.25,
+                0.25,
+                expected_rc=(64.0, 64.0),
+                half_window=24,
+                oversample=16,
+                coherent_gain=float(meta_odd["coherent_gain"]),
+            )
+            assert ipr_odd.peak_error_m < 0.05
+
+    # Non-baseband X-band parity with fastsar.quality.point_target at ss=0.35 m.
+    import fastsar.quality as fqual
+
+    srp_llh = np.array([37.0, -122.0, 0.0], dtype=np.float64)
+    srp0 = np.asarray(wgs84.geodetic_to_cartesian(srp_llh), dtype=np.float64)
+    east = np.asarray(wgs84.east(srp_llh), dtype=np.float64)
+    north = np.asarray(wgs84.north(srp_llh), dtype=np.float64)
+    up = np.asarray(wgs84.up(srp_llh), dtype=np.float64)
+    n_p, n_s = 128, 128
+    fc_x, bw_x = 9.6e9, 300.0e6
+    fx0_x = fc_x - 0.5 * bw_x
+    df_x = bw_x / (n_s - 1)
+    ts_x = np.linspace(0.0, 1.0, n_p, dtype=np.float64)
+    t_rel_x = ts_x - ts_x[n_p // 2]
+    vel_x = 100.0 * east
+    graze_x = math.radians(45.0)
+    arp_mid_x = srp0 + 4_000.0 * (-math.cos(graze_x) * north + math.sin(graze_x) * up)
+    arp_pos_x = arp_mid_x[None, :] + t_rel_x[:, None] * vel_x[None, :]
+    sig_x = np.ones((n_p, n_s), dtype=np.complex64)
+    cphd_x = tmp_path / "xband_ss035.cphd"
+    write_cphd(
+        cphd_x,
+        ComplexPulseMatrix(
+            data=sig_x,
+            timestamps_s=ts_x,
+            srp_ecef=srp0,
+            fx0_hz=fx0_x,
+            fx_step_hz=df_x,
+            arp_pos_ecef=arp_pos_x,
+            arp_vel_ecef=np.broadcast_to(vel_x[None, :], (n_p, 3)).copy(),
+            polarization="HH",
+        ),
+        collection_id="XBAND_TEST",
+    )
+    sicd_x = tmp_path / "xband_ss035.sicd"
+    img_x, meta_x = imager.form_image_with_meta(
+        scenario,
+        cphd_x,
+        sicd_x,
+        algorithm="bp",
+        mode="spotlight",
+        grid_size=(128, 128),
+        pixel_spacing_m=(0.35, 0.35),
+    )
+    ipr_x = measure_ipr(
+        img_x,
+        0.35,
+        0.35,
+        expected_rc=(64.0, 64.0),
+        half_window=24,
+        oversample=16,
+        coherent_gain=float(meta_x["coherent_gain"]),
+    )
+    pt_x = fqual.point_target(
+        np.ascontiguousarray(img_x.T),
+        (64, 64),
+        d_az=0.35,
+        d_rg=0.35,
+        half=24,
+        up=16,
+    )
+    assert abs(ipr_x.range_res_m - float(pt_x["res_rg"])) < 0.03
+    assert abs(ipr_x.pslr_range_db - float(pt_x["pslr_rg"])) < 0.4
+    assert abs(ipr_x.islr_2d_db - float(pt_x["islr_2d"])) < 0.6
+    assert 0.55 < ipr_x.range_res_m < 0.70
+    assert -14.0 < ipr_x.pslr_range_db < -12.5
+    assert -8.0 < ipr_x.islr_2d_db < -5.5
+
+    # Verify windowed coherent gain matches FastSAR's unnormalized taylor window scaling.
+    sicd_win = tmp_path / "spot_win.sicd"
+    img_win, meta_win = imager.form_image_with_meta(
+        scenario,
+        cphd_spot,
+        sicd_win,
+        algorithm="bp",
+        mode="spotlight",
+        grid_size=(128, 128),
+        pixel_spacing_m=(0.25, 0.25),
+        window=True,
+    )
+    ipr_win = measure_ipr(
+        img_win,
+        0.25,
+        0.25,
+        expected_rc=(64.0, 64.0),
+        half_window=24,
+        oversample=16,
+        coherent_gain=float(meta_win["coherent_gain"]),
+    )
+    assert ipr_win.rcs_meas_dbsm is not None and abs(ipr_win.rcs_meas_dbsm) < 0.2
 
     # Verify mode mappings for sliding_spotlight, stripmap, and burst.
     expected_mode_types = {

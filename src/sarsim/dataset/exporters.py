@@ -75,8 +75,6 @@ def export_coco_json(
         area_px = float(np.sum(mask > 0))
         x0, y0, bw, bh = rec.bbox_xywh
         bbox = [round(float(x0), 3), round(float(y0), 3), round(float(bw), 3), round(float(bh), 3)]
-        if area_px <= 0.0:
-            area_px = float(bw * bh)
 
         if segmentation_format == "rle":
             segmentation: Any = mask_to_coco_rle(mask)

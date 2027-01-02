@@ -65,8 +65,6 @@ def compute_coherent_gain(
     w_rg = np.asarray(
         taylor(num_samples, nbar=window_nbar, sll=window_sll_db, norm=False), dtype=np.float64
     )
-    w_az = w_az / float(np.mean(w_az))
-    w_rg = w_rg / float(np.mean(w_rg))
     return float(np.sum(w_az) * np.sum(w_rg))
 
 
@@ -90,13 +88,38 @@ def upsample_2d(patch: ComplexArray, oversample: int = 16) -> NDArray[np.complex
     n_r, n_c = arr.shape
     out_r = n_r * oversample
     out_c = n_c * oversample
-    spec = np.fft.fftshift(np.fft.fft2(arr))
+
+    spec_raw = np.fft.fft2(arr)
+    p = np.abs(spec_raw) ** 2
+    p_r = np.sum(p, axis=1)
+    ang_r = 2.0 * np.pi * np.arange(n_r, dtype=np.float64) / float(n_r)
+    omega_r = math.atan2(float(np.sum(p_r * np.sin(ang_r))), float(np.sum(p_r * np.cos(ang_r))))
+    p_c = np.sum(p, axis=0)
+    ang_c = 2.0 * np.pi * np.arange(n_c, dtype=np.float64) / float(n_c)
+    omega_c = math.atan2(float(np.sum(p_c * np.sin(ang_c))), float(np.sum(p_c * np.cos(ang_c))))
+
+    r_idx = np.arange(n_r, dtype=np.float64)
+    c_idx = np.arange(n_c, dtype=np.float64)
+    arr_bb = arr * np.exp(-1j * (omega_r * r_idx[:, None] + omega_c * c_idx[None, :]))
+    spec = np.fft.fftshift(np.fft.fft2(arr_bb))
+
     padded = np.zeros((out_r, out_c), dtype=np.complex128)
-    r0 = (out_r - n_r) // 2
-    c0 = (out_c - n_c) // 2
+    r0 = out_r // 2 - n_r // 2
+    c0 = out_c // 2 - n_c // 2
     padded[r0 : r0 + n_r, c0 : c0 + n_c] = spec
+    if n_r % 2 == 0:
+        padded[r0, c0 : c0 + n_c] *= 0.5
+        padded[r0 + n_r, c0 : c0 + n_c] = padded[r0, c0 : c0 + n_c]
+    if n_c % 2 == 0:
+        r_end = r0 + n_r + (1 if n_r % 2 == 0 else 0)
+        padded[r0:r_end, c0] *= 0.5
+        padded[r0:r_end, c0 + n_c] = padded[r0:r_end, c0]
+
+    up_bb = np.fft.ifft2(np.fft.ifftshift(padded)) * float(oversample * oversample)
+    r_up = np.arange(out_r, dtype=np.float64) / float(oversample)
+    c_up = np.arange(out_c, dtype=np.float64) / float(oversample)
     return np.asarray(
-        np.fft.ifft2(np.fft.ifftshift(padded)) * float(oversample * oversample),
+        up_bb * np.exp(1j * (omega_r * r_up[:, None] + omega_c * c_up[None, :])),
         dtype=np.complex128,
     )
 
@@ -156,7 +179,7 @@ def _measure_1d_cut(
 
     left_side = power[:lo]
     right_side = power[hi + 1 :]
-    if left_side.size == 0 and right_side.size == 0:
+    if lo == 0 or hi == int(power.shape[0]) - 1 or (left_side.size == 0 and right_side.size == 0):
         pslr_db = float("nan")
         islr_db = float("nan")
     else:
@@ -256,7 +279,13 @@ def measure_ipr(
 
     peak_row = float(r0) + (float(pr_i) + dr_off) / float(oversample)
     peak_col = float(c0) + (float(pc_i) + dc_off) / float(oversample)
-    peak_amp = float(np.abs(up[pr_i, pc_i]))
+    p_peak = float(power[pr_i, pc_i])
+    p_est = p_peak
+    if 0 < pr_i < power.shape[0] - 1 and 0 < pc_i < power.shape[1] - 1:
+        dr_term = -0.25 * (float(power[pr_i - 1, pc_i]) - float(power[pr_i + 1, pc_i])) * dr_off
+        dc_term = -0.25 * (float(power[pr_i, pc_i - 1]) - float(power[pr_i, pc_i + 1])) * dc_off
+        p_est = float(np.clip(p_peak + dr_term + dc_term, p_peak, 1.1 * p_peak))
+    peak_amp = math.sqrt(max(p_est, 0.0))
 
     step_r = float(row_ss_m) / float(oversample)
     step_c = float(col_ss_m) / float(oversample)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -11,25 +12,29 @@ from sarsim.dataset.generator import generate_atr_dataset, load_sweep_config
 
 
 def cmd_generate_dataset(args: argparse.Namespace) -> int:
-    t0 = time.perf_counter()
-    cfg = load_sweep_config(Path(args.config))
-    out_dir = Path(args.out)
-    records = generate_atr_dataset(cfg, out_dir, resume=not bool(args.no_resume))
-    elapsed_s = time.perf_counter() - t0
+    try:
+        t0 = time.perf_counter()
+        cfg = load_sweep_config(Path(args.config))
+        out_dir = Path(args.out)
+        records = generate_atr_dataset(cfg, out_dir, resume=not bool(args.no_resume))
+        elapsed_s = time.perf_counter() - t0
 
-    coco_path: str | None = None
-    if args.coco_out is not None:
-        coco_path = str(export_coco_json(records, Path(args.coco_out)))
+        coco_path: str | None = None
+        if args.coco_out is not None:
+            coco_path = str(export_coco_json(records, Path(args.coco_out)))
 
-    wds_path: str | None = None
-    if args.wds_out is not None:
-        wds_path = str(
-            export_webdataset_tar(
-                records,
-                Path(args.wds_out),
-                shard_prefix=str(args.shard_prefix),
+        wds_path: str | None = None
+        if args.wds_out is not None:
+            wds_path = str(
+                export_webdataset_tar(
+                    records,
+                    Path(args.wds_out),
+                    shard_prefix=str(args.shard_prefix),
+                )
             )
-        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     splits: dict[str, int] = {}
     for rec in records:

@@ -87,6 +87,10 @@ if ref.shape != sec.shape or ref.ndim != 2:
     raise ValueError(f"Expected matching 2D SLCs, got {ref.shape} vs {sec.shape}")
 
 rows, cols = ref.shape
+if rows < az_looks or cols < rg_looks:
+    raise ValueError(
+        f"SLC shape ({rows}, {cols}) is smaller than looks ({az_looks}, {rg_looks})"
+    )
 gdal.UseExceptions()
 
 def write_envi(path: Path, arr: np.ndarray, gdal_dtype: int) -> None:
@@ -224,6 +228,14 @@ if unw is None:
 
 range_delay_m = (unw * (wavelength_m / (4.0 * math.pi))).astype(np.float32)
 
+ccl_ds = gdal.Open(str(ccl_path))
+ccl = np.asarray(ccl_ds.GetRasterBand(1).ReadAsArray(), dtype=np.int32)
+ccl_ds = None
+valid_unw = (ccl != 0) & np.isfinite(unw)
+valid_delay = (ccl != 0) & np.isfinite(range_delay_m)
+unw_median = float(np.median(unw[valid_unw])) if np.any(valid_unw) else float("nan")
+delay_median = float(np.median(range_delay_m[valid_delay])) if np.any(valid_delay) else float("nan")
+
 np.save(work_dir / "interferogram.npy", ifg)
 np.save(work_dir / "coherence.npy", coh)
 np.save(work_dir / "wrapped_phase.npy", wrapped)
@@ -242,8 +254,8 @@ meta = {
     "wavelength_m": wavelength_m,
     "coherence_mean": float(np.nanmean(coh)),
     "wrapped_phase_mean_rad": float(np.angle(np.nanmean(np.exp(1j * wrapped)))),
-    "unwrapped_phase_median_rad": float(np.nanmedian(unw)),
-    "range_delay_median_m": float(np.nanmedian(range_delay_m)),
+    "unwrapped_phase_median_rad": unw_median,
+    "range_delay_median_m": delay_median,
 }
 (work_dir / "result.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 print(json.dumps(meta))
@@ -336,6 +348,10 @@ def run_repeat_pass_insar(
     sec = np.asarray(sec_slc, dtype=np.complex64)
     if ref.shape != sec.shape or ref.ndim != 2:
         raise ValueError(f"Expected matching 2D SLC arrays, got {ref.shape} and {sec.shape}")
+    if ref.shape[0] < azimuth_looks or ref.shape[1] < range_looks:
+        raise ValueError(
+            f"SLC shape {ref.shape} is smaller than looks ({azimuth_looks}, {range_looks})"
+        )
 
     py = Path(python_path) if python_path is not None else DEFAULT_ISCE3_PYTHON
     if not py.exists():

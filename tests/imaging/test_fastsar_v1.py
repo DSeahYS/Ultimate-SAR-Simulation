@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import sarkit.sicd as sks
 import sarkit.wgs84 as wgs84
 import tifffile
 
@@ -18,6 +19,7 @@ from sarsim.imaging import (
     FastSARBackend,
     QualityReport,
     StackResult,
+    compute_ground_axes,
     estimate_rgiqe,
     run_autofocus,
     run_process_stack,
@@ -36,6 +38,7 @@ def _make_synthetic_cphd(
     fc_hz: float = 10.0e9,
     bw_hz: float = 300.0e6,
     quad_err_rad: float = 0.0,
+    heading_deg: float = 0.0,
 ) -> tuple[Path, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Synthesize a clean spotlight CPHD with optional quadratic phase error."""
     srp_llh = np.array([37.0, -122.0, 0.0], dtype=np.float64)
@@ -52,8 +55,11 @@ def _make_synthetic_cphd(
     t_rel = ts - ts[n_pulses // 2]
     slant = 4_000.0
     graze = math.radians(45.0)
-    vel_vec = 100.0 * east
-    arp_mid = srp0 + slant * (-math.cos(graze) * north + math.sin(graze) * up)
+    hdg = math.radians(heading_deg)
+    along = math.cos(hdg) * east + math.sin(hdg) * north
+    right = math.sin(hdg) * east - math.cos(hdg) * north
+    vel_vec = 100.0 * along
+    arp_mid = srp0 + slant * (math.cos(graze) * right + math.sin(graze) * up)
     arp_pos = arp_mid[None, :] + t_rel[:, None] * vel_vec[None, :]
     arp_vel = np.broadcast_to(vel_vec[None, :], (n_pulses, 3)).copy()
 
@@ -344,3 +350,78 @@ def test_autofocus_and_rgiqe_on_corrupted_cphd(
     assert rc_q == 0
     q_payload = json.loads(capsys.readouterr().out)
     assert math.isfinite(q_payload["predicted_rniirs"])
+
+    # Verify run_autofocus on non-eastbound trajectory populates accurate ARPPoly & UVectECF.
+    p_ne, srp_ne, east_ne, north_ne, up_ne = _make_synthetic_cphd(
+        tmp_path / "ne_blur.cphd",
+        [(0.0, 0.0, 0.0, 1.0)],
+        n_pulses=128,
+        n_samples=128,
+        quad_err_rad=2.5,
+        heading_deg=35.0,
+    )
+    sicd_ne = tmp_path / "ne_focused.sicd"
+    run_autofocus(
+        p_ne,
+        sicd_ne,
+        rounds=2,
+        grid_size=(128, 128),
+        pixel_spacing_m=(0.25, 0.25),
+    )
+    assert validate_sicd(sicd_ne) == []
+    with sicd_ne.open("rb") as fh:
+        reader = sks.NitfReader(fh)  # type: ignore[no-untyped-call]
+        xml = reader.metadata.xmltree
+        reader.done()  # type: ignore[no-untyped-call]
+    hdg = math.radians(35.0)
+    along_ne = math.cos(hdg) * east_ne + math.sin(hdg) * north_ne
+    right_ne = math.sin(hdg) * east_ne - math.cos(hdg) * north_ne
+    vel_ne = 100.0 * along_ne
+    arp_mid_ne = srp_ne + 4_000.0 * (
+        math.cos(math.radians(45.0)) * right_ne + math.sin(math.radians(45.0)) * up_ne
+    )
+    exp_row, exp_col = compute_ground_axes(srp_ne, arp_mid_ne, vel_ne)
+    u_row_xml = np.array(
+        [
+            float(xml.findtext(f"./{{*}}Grid/{{*}}Row/{{*}}UVectECF/{{*}}{ax}") or 0.0)
+            for ax in "XYZ"
+        ]
+    )
+    u_col_xml = np.array(
+        [
+            float(xml.findtext(f"./{{*}}Grid/{{*}}Col/{{*}}UVectECF/{{*}}{ax}") or 0.0)
+            for ax in "XYZ"
+        ]
+    )
+    assert float(np.linalg.norm(u_row_xml - exp_row)) < 1.0e-5
+    assert float(np.linalg.norm(u_col_xml - exp_col)) < 1.0e-5
+    assert xml.findtext("./{*}ImageFormation/{*}AzAutofocus") == "GLOBAL"
+    arp_poly_el = xml.find("./{*}Position/{*}ARPPoly")
+    assert arp_poly_el is not None
+    t_mid = float(xml.findtext("./{*}Grid/{*}TimeCOAPoly/{*}Coef") or 0.5)
+    for axis_idx, tag in enumerate(("X", "Y", "Z")):
+        poly_el = arp_poly_el.find(f"./{{*}}{tag}")
+        assert poly_el is not None
+        coefs = sorted(
+            (int(c.attrib.get("exponent1", "0")), float(c.text or "0.0"))
+            for c in poly_el.findall("./{*}Coef")
+        )
+        max_ord = coefs[-1][0]
+        arr = np.zeros(max_ord + 1, dtype=np.float64)
+        for ord_i, val in coefs:
+            arr[ord_i] = val
+        pos_eval = float(np.polynomial.polynomial.polyval(t_mid, arr))
+        vel_poly = np.polynomial.polynomial.polyder(arr)
+        vel_eval = float(np.polynomial.polynomial.polyval(t_mid, vel_poly))
+        assert abs(pos_eval - float(arp_mid_ne[axis_idx])) < 0.05
+        assert abs(vel_eval - float(vel_ne[axis_idx])) < 0.05
+
+    # Verify estimate_rgiqe(..., cphd_path=...) calls Radiometry.snr without TypeError.
+    try:
+        q_cphd = estimate_rgiqe(sicd_focused, cphd_path=p_blur)
+    except ValueError as exc:
+        # Synthetic CPHDs lack PTRef/antenna pattern; reaching Radiometry confirms no TypeError.
+        assert "reference level" in str(exc) or "antenna" in str(exc)
+    else:
+        assert math.isfinite(q_cphd.snr_db)
+        assert q_cphd.snr_source.startswith("cphd:")

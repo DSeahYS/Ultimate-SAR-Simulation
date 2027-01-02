@@ -29,7 +29,8 @@ from sarsim.dataset import (
     project_vertices_to_pixels,
     rasterize_mesh_mask,
 )
-from sarsim.dataset.generator import RenderedSample
+from sarsim.dataset.generator import RenderedSample, apply_clutter_scaled
+from sarsim.physics.clutter import ClutterConfig, apply_clutter_to_image
 from sarsim.trajectory._frames import enu_basis, geodetic_to_ecef
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
@@ -430,3 +431,257 @@ def test_gpu_atr_shard_peak_inside_bbox(tmp_path: Path) -> None:
         assert Path(rec.png_path).is_file()
         assert Path(rec.complex_npy_path).is_file()
         assert Path(rec.mask_path).is_file()
+
+
+def test_apply_clutter_scaled_amplitude() -> None:
+    img = np.zeros((16, 16), dtype=np.complex64)
+    img[8, 8] = 50.0 + 10.0j
+    clutter_cfg = ClutterConfig(model="rayleigh", mean_sigma0_dbsm=-12.0, seed=11)
+    coherent_gain = 128.0
+    row_ss_m = 0.25
+    col_ss_m = 0.16
+    scale = coherent_gain * math.sqrt(row_ss_m * col_ss_m)
+
+    unscaled = apply_clutter_to_image(np.zeros_like(img), clutter_cfg)
+    scaled_img = apply_clutter_scaled(
+        img,
+        clutter_cfg,
+        coherent_gain=coherent_gain,
+        row_ss_m=row_ss_m,
+        col_ss_m=col_ss_m,
+    )
+    assert np.allclose(scaled_img - img, (unscaled * scale).astype(np.complex64), rtol=1.0e-5)
+
+
+def test_project_bbox_clamps_offgrid_and_front_facing_cull() -> None:
+    meta = GridMetadata(
+        shape=(32, 40),
+        row_ss_m=0.5,
+        col_ss_m=0.5,
+        e1=np.array([1.0, 0.0, 0.0]),
+        e2=np.array([0.0, 1.0, 0.0]),
+        los_vec=np.array([0.0, 0.0, 1.0]),
+    )
+    verts_high = np.array([[100.0, 100.0, 0.0], [105.0, 105.0, 0.0]], dtype=np.float64)
+    x0, y0, w, h = project_bbox_xywh(verts_high, meta, pad_px=2.0)
+    assert x0 == 40.0 and y0 == 32.0 and w == 0.0 and h == 0.0
+
+    verts_low = np.array([[-100.0, -100.0, 0.0], [-95.0, -95.0, 0.0]], dtype=np.float64)
+    x0, y0, w, h = project_bbox_xywh(verts_low, meta, pad_px=2.0)
+    assert x0 == 0.0 and y0 == 0.0 and w == 0.0 and h == 0.0
+
+    tri_verts = np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]], dtype=np.float64)
+    front_face = np.array([[0, 1, 2]], dtype=np.int64)
+    back_face = np.array([[0, 2, 1]], dtype=np.int64)
+    assert int(rasterize_mesh_mask(tri_verts, front_face, meta, front_facing_only=True).sum()) > 0
+    assert int(rasterize_mesh_mask(tri_verts, back_face, meta, front_facing_only=True).sum()) == 0
+    assert int(rasterize_mesh_mask(tri_verts, back_face, meta, front_facing_only=False).sum()) > 0
+
+    meta_graze_only = GridMetadata(
+        shape=(32, 40),
+        row_ss_m=0.5,
+        col_ss_m=0.5,
+        e1=np.array([1.0, 0.0, 0.0]),
+        e2=np.array([0.0, 1.0, 0.0]),
+        grazing_angle_deg=45.0,
+    )
+    front_graze = rasterize_mesh_mask(
+        tri_verts, front_face, meta_graze_only, front_facing_only=True
+    )
+    back_graze = rasterize_mesh_mask(
+        tri_verts, back_face, meta_graze_only, front_facing_only=True
+    )
+    assert int(front_graze.sum()) > 0
+    assert int(back_graze.sum()) == 0
+
+
+def test_resume_survives_truncated_final_jsonl_line(tmp_path: Path) -> None:
+    cfg = DatasetSweepConfig(
+        name="trunc_resume",
+        targets=[
+            DatasetTargetSpec(
+                label="trihedral_1m",
+                category_id=1,
+                mesh_path=BENCH_DIR / "trihedral_1m.obj",
+            )
+        ],
+        azimuths_deg=[35.0, 55.0],
+        depressions_deg=[25.0],
+        polarizations=["HH"],
+        snr_db_levels=[None],
+        grid_size=(32, 32),
+        pixel_spacing_m=(0.2, 0.2),
+    )
+    calls = 0
+
+    def counting_renderer(
+        c: DatasetSweepConfig,
+        t: DatasetTargetSpec,
+        az: float,
+        dep: float,
+        pol: str,
+        snr: float | None,
+        seed: int,
+        sicd_path: Path,
+    ) -> RenderedSample:
+        nonlocal calls
+        calls += 1
+        return _synthetic_renderer(c, t, az, dep, pol, snr, seed, sicd_path)
+
+    out_dir = tmp_path / "trunc_shard"
+    records = generate_atr_dataset(cfg, out_dir, resume=True, sample_renderer=counting_renderer)
+    assert calls == 2
+    manifest_path = out_dir / "manifest.jsonl"
+    with manifest_path.open("a", encoding="utf-8") as fh:
+        fh.write('{"sample_id": "partial_tail')
+
+    with pytest.warns(RuntimeWarning, match="truncated final line"):
+        resumed = generate_atr_dataset(
+            cfg, out_dir, resume=True, sample_renderer=counting_renderer
+        )
+    assert calls == 2
+    assert [r.sample_id for r in resumed] == [r.sample_id for r in records]
+    repaired_lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    assert len(repaired_lines) == 2
+    for line in repaired_lines:
+        json.loads(line)
+
+    # Non-final corrupt line must still raise JSONDecodeError.
+    lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    manifest_path.write_text('{"bad":\n' + "\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        generate_atr_dataset(cfg, out_dir, resume=True, sample_renderer=counting_renderer)
+
+
+def test_export_coco_json_empty_mask_zero_area(tmp_path: Path) -> None:
+    mask_path = tmp_path / "empty_mask.png"
+    Image.fromarray(np.zeros((32, 32), dtype=np.uint8), mode="L").save(mask_path, format="PNG")
+    rec = DatasetSampleRecord(
+        sample_id="empty_001",
+        split="train",
+        label="target",
+        category_id=1,
+        azimuth_deg=0.0,
+        depression_deg=30.0,
+        pol="HH",
+        snr_db=None,
+        freq_hz=10.0e9,
+        bandwidth_hz=300.0e6,
+        sicd_path=str(tmp_path / "a.sicd"),
+        png_path=str(tmp_path / "a.png"),
+        complex_npy_path=str(tmp_path / "a.npy"),
+        mask_path=str(mask_path),
+        bbox_xywh=(10.0, 12.0, 5.0, 6.0),
+        peak_inside_bbox=False,
+        peak_rc=(0, 0),
+        image_shape=(32, 32),
+        pixel_spacing_m=(0.1, 0.1),
+        mask_area_px=0,
+    )
+    coco_path = export_coco_json([rec], tmp_path / "empty_coco.json")
+    coco = json.loads(coco_path.read_text(encoding="utf-8"))
+    assert coco["annotations"][0]["area"] == 0.0
+
+
+def test_gpu_runner_clutter_rewrite_preserves_arppoly_bw_and_default_override(
+    tmp_path: Path,
+) -> None:
+    import sarkit.sicd as sks
+
+    from sarsim.contracts.types import BounceEventTable
+    from sarsim.dataset.generator import _GpuPipelineRunner
+    from sarsim.schema.scenario import load_scenario
+
+    base = load_scenario(SCENARIO_DIR / "leo_spotlight.yaml", check_paths=False)
+    base_diff_fc = base.model_copy(
+        update={"waveform": base.waveform.model_copy(update={"center_freq_hz": 5.4e9})}
+    )
+    default_fc = float(DatasetSweepConfig.model_fields["center_freq_hz"].default)
+    cfg = DatasetSweepConfig(
+        name="clutter_meta_test",
+        targets=[
+            DatasetTargetSpec(
+                label="trihedral_1m",
+                category_id=1,
+                mesh_path=BENCH_DIR / "trihedral_1m.obj",
+            )
+        ],
+        azimuths_deg=[45.0],
+        depressions_deg=[30.0],
+        pulse_count=16,
+        num_samples=32,
+        prf_hz=32.0,
+        grid_size=(16, 16),
+        pixel_spacing_m=(0.25, 0.25),
+        aperture_deg=4.0,
+        center_freq_hz=default_fc,
+        window=True,
+        clutter={"model": "rayleigh", "mean_sigma0_dbsm": -12.0},
+    )
+
+    class _StubTracer:
+        def trace(self, _sc: object, _plat: object) -> BounceEventTable:
+            return BounceEventTable(
+                pulse_idx=np.zeros(0, dtype=np.int64),
+                bounce_order=np.zeros(0, dtype=np.int64),
+                delay_s=np.zeros(0, dtype=np.float64),
+                slant_range_m=np.zeros(0, dtype=np.float64),
+                jones=np.zeros((0, 2, 2), dtype=np.complex128),
+                material_id=np.zeros(0, dtype=np.str_),
+            )
+
+    seen_fc: list[float] = []
+
+    class _StubImager:
+        def form_image_with_meta(
+            self,
+            sc: object,
+            _cphd_path: Path,
+            _sicd_path: Path,
+            *,
+            grid_size: tuple[int, int],
+            pixel_spacing_m: tuple[float, float],
+        ) -> tuple[np.ndarray, dict[str, object]]:
+            from sarsim.schema.scenario import ScenarioSpec
+
+            assert isinstance(sc, ScenarioSpec)
+            seen_fc.append(float(sc.waveform.center_freq_hz))
+            lat0, lon0, alt0 = cfg.origin_llh
+            scp_ecf = geodetic_to_ecef(lat0, lon0, alt0)
+            rot = enu_basis(lat0, lon0)
+            img = np.zeros(grid_size, dtype=np.complex64)
+            img[8, 8] = 5.0 + 0.0j
+            return img, {
+                "algorithm": "bp",
+                "sicd_mode_type": "SPOTLIGHT",
+                "sicd_shape": [grid_size[0], grid_size[1]],
+                "scp_ecf": scp_ecf.tolist(),
+                "u_row_ecf": (rot @ np.array([1.0, 0.0, 0.0])).tolist(),
+                "u_col_ecf": (rot @ np.array([0.0, 1.0, 0.0])).tolist(),
+                "row_ss_m": pixel_spacing_m[0],
+                "col_ss_m": pixel_spacing_m[1],
+                "center_freq_hz": float(sc.waveform.center_freq_hz),
+                "bandwidth_hz": float(sc.waveform.bandwidth_hz),
+                "coherent_gain": None,
+            }
+
+    runner = _GpuPipelineRunner(cfg, base_diff_fc)
+    runner._tracer = _StubTracer()
+    runner._imager = _StubImager()
+    sicd_path = tmp_path / "sicd" / "sample.sicd"
+    sicd_path.parent.mkdir(parents=True, exist_ok=True)
+    runner.render(cfg, cfg.targets[0], 45.0, 30.0, "HH", None, 7, sicd_path)
+
+    assert seen_fc == [default_fc]
+    with sicd_path.open("rb") as fh:
+        reader = sks.NitfReader(fh)
+        xh = sks.XmlHelper(reader.metadata.xmltree)
+        reader.done()
+    arp_poly = np.asarray(xh.load("./{*}Position/{*}ARPPoly"), dtype=np.float64)
+    assert arp_poly.shape == (6, 3)
+    row_bw = float(xh.load("./{*}Grid/{*}Row/{*}ImpRespBW"))
+    row_wid = float(xh.load("./{*}Grid/{*}Row/{*}ImpRespWid"))
+    assert math.isclose(row_wid, 1.18 * 0.886 / row_bw, rel_tol=1e-9)
+    col_bw = float(xh.load("./{*}Grid/{*}Col/{*}ImpRespBW"))
+    assert col_bw != 0.8 / 0.25
+    assert col_bw > 0.0

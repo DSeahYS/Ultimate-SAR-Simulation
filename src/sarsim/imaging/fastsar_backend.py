@@ -122,6 +122,10 @@ def _estimate_mid_velocity_ecf(
     tx_time: FloatArray,
 ) -> FloatArray:
     mid = ant_ecf.shape[0] // 2
+    if ant_ecf.shape[0] >= 3 and mid - 1 >= 0 and mid + 1 < ant_ecf.shape[0]:
+        dt = float(tx_time[mid + 1] - tx_time[mid - 1])
+        if dt > 0.0:
+            return np.asarray((ant_ecf[mid + 1] - ant_ecf[mid - 1]) / dt, dtype=np.float64)
     if ant_ecf.shape[0] >= 2:
         dt = float(tx_time[-1] - tx_time[0])
         if dt > 0.0:
@@ -130,6 +134,44 @@ def _estimate_mid_velocity_ecf(
         rot = np.asarray(meta["R"], dtype=np.float64)
         return np.asarray(rot.T @ np.array([1.0, 0.0, 0.0], dtype=np.float64), dtype=np.float64)
     return np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+
+def _read_cphd_summary(cphd_path: Path) -> dict[str, Any]:
+    import sarkit.cphd as skc
+
+    with cphd_path.open("rb") as fh:
+        reader = skc.Reader(fh)  # type: ignore[no-untyped-call]
+        xmltree = reader.metadata.xmltree
+        reader.done()  # type: ignore[no-untyped-call]
+    ref_ch = xmltree.findtext("./{*}Channel/{*}RefChId")
+    n_pulses: int | None = None
+    n_samples: int | None = None
+    for chan in xmltree.findall("./{*}Data/{*}Channel"):
+        cid = chan.findtext("./{*}Identifier")
+        if ref_ch is None or cid == ref_ch:
+            nv = chan.findtext("./{*}NumVectors")
+            ns = chan.findtext("./{*}NumSamples")
+            if nv is not None and ns is not None:
+                n_pulses, n_samples = int(nv), int(ns)
+                break
+    fx_min_s = xmltree.findtext("./{*}Global/{*}FxBand/{*}FxMin")
+    fx_max_s = xmltree.findtext("./{*}Global/{*}FxBand/{*}FxMax")
+    center_freq_hz: float | None = None
+    bandwidth_hz: float | None = None
+    if fx_min_s is not None and fx_max_s is not None:
+        fx_min = float(fx_min_s)
+        fx_max = float(fx_max_s)
+        bandwidth_hz = float(fx_max - fx_min)
+        center_freq_hz = float(0.5 * (fx_min + fx_max))
+    return {
+        "cphd_shape": (
+            [n_pulses, n_samples] if n_pulses is not None and n_samples is not None else None
+        ),
+        "center_freq_hz": center_freq_hz,
+        "bandwidth_hz": bandwidth_hz,
+        "n_pulses": n_pulses,
+        "n_samples": n_samples,
+    }
 
 
 class FastSARBackend:
@@ -299,6 +341,12 @@ class FastSARBackend:
                 if isinstance(terrain_raw, dict)
                 else None
             )
+            cphd_info = _read_cphd_summary(Path(cphd_path))
+            dem_coh_gain: float | None = None
+            if cphd_info["n_pulses"] is not None and cphd_info["n_samples"] is not None:
+                dem_coh_gain = compute_coherent_gain(
+                    cphd_info["n_pulses"], cphd_info["n_samples"], window=use_window
+                )
             dem_result_meta: dict[str, Any] = {
                 "sicd_path": str(out_path),
                 "cphd_path": str(cphd_path),
@@ -308,9 +356,13 @@ class FastSARBackend:
                 "sicd_mode_type": _SICD_MODE_MAP[coll_mode],
                 "backend": resolved_backend,
                 "window": use_window,
+                "cphd_shape": cphd_info["cphd_shape"],
                 "sicd_shape": [int(img_dem.shape[0]), int(img_dem.shape[1])],
                 "row_ss_m": float(dem_meta["row_ss_m"]),
                 "col_ss_m": float(dem_meta["col_ss_m"]),
+                "center_freq_hz": cphd_info["center_freq_hz"],
+                "bandwidth_hz": cphd_info["bandwidth_hz"],
+                "coherent_gain": dem_coh_gain,
                 "terrain": terrain_info,
                 "sicd_errors": sicd_errors_dem,
                 "timing_s": {"total": round(t1_dem - t0_dem, 4)},
@@ -340,6 +392,12 @@ class FastSARBackend:
         mid = n_pulses // 2
         arp_pos_mid = np.asarray(ant_ecf[mid], dtype=np.float64)
         arp_vel_mid = _estimate_mid_velocity_ecf(fs_meta, ant_ecf, tx_time)
+        if n_pulses >= 2:
+            u0 = _unit(ant_ecf[0] - scp_ecf)
+            u1 = _unit(ant_ecf[-1] - scp_ecf)
+            aperture_angle_rad = float(np.arccos(np.clip(float(np.dot(u0, u1)), -1.0, 1.0)))
+        else:
+            aperture_angle_rad = 0.0
 
         if e1_local is not None and e2_local is not None:
             e1 = _unit(np.asarray(e1_local, dtype=np.float64))
@@ -420,7 +478,14 @@ class FastSARBackend:
             "image_form_algo": _SICD_ALGO_MAP[algo],
             "scp_ecf": scp_ecf,
             "arp_pos_ecf": arp_pos_mid,
-            "arp_vel_ecef": arp_vel_mid,
+            "arp_vel_ecf": arp_vel_mid,
+            "u_row_ecf": u_row_ecf,
+            "u_col_ecf": u_col_ecf,
+            "arp_pos_history_ecf": ant_ecf,
+            "tx_time_s": tx_time,
+            "aperture_angle_rad": aperture_angle_rad,
+            "window": use_window,
+            "t_start_proc": 0.0,
             "row_ss_m": row_ss,
             "col_ss_m": col_ss,
             "center_freq_hz": center_freq_hz,

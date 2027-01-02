@@ -55,10 +55,14 @@ def _probe_optix() -> str:
 
 
 def _probe_fastsar_cuda() -> str:
+    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     try:
         import cupy
-    except ImportError:
-        return "NOT_INSTALLED"
+        import fastsar
+    except ImportError as exc:
+        return f"NOT_INSTALLED ({exc.name})"
+    except Exception as exc:
+        return f"UNAVAILABLE ({type(exc).__name__}: {exc})"
     try:
         count = int(cupy.cuda.runtime.getDeviceCount())
         if count < 1:
@@ -70,9 +74,23 @@ def _probe_fastsar_cuda() -> str:
             if isinstance(raw_name, bytes)
             else str(raw_name)
         )
-        return f"AVAILABLE ({name}, CuPy {cupy.__version__})"
+        fs_ver = str(getattr(fastsar, "__version__", "installed"))
+        return f"AVAILABLE ({name}, CuPy {cupy.__version__}, FastSAR {fs_ver})"
     except Exception as exc:
         return f"UNAVAILABLE ({type(exc).__name__}: {exc})"
+
+
+def _probe_isce3_env() -> str:
+    try:
+        from sarsim.insar.isce3_bridge import probe_isce3
+    except ImportError:
+        return "NOT_INSTALLED"
+    info = probe_isce3()
+    if info.get("available"):
+        ver = info.get("version", "unknown")
+        cuda_tag = "cuda" if info.get("cuda_usable") else "cpu"
+        return f"AVAILABLE (isce3 {ver}, {cuda_tag}, {info.get('python_path')})"
+    return f"UNAVAILABLE ({info.get('error', 'unknown error')})"
 
 
 def _probe_jax_cuda() -> str:
@@ -100,6 +118,7 @@ def cmd_doctor(_args: argparse.Namespace | None = None) -> int:
     print(f"drjit_cuda: {_probe_drjit_cuda()}")
     print(f"optix: {_probe_optix()}")
     print(f"fastsar_cuda: {_probe_fastsar_cuda()}")
+    print(f"isce3_env: {_probe_isce3_env()}")
     print(f"jax_cuda: {_probe_jax_cuda()}")
     return 0
 

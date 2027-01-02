@@ -66,42 +66,50 @@ def _make_synthetic_pulses(n_pulses: int, n_samples: int) -> ComplexPulseMatrix:
 
 
 def cmd_roundtrip_bus(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cphd_path = out_dir / "sample.cphd"
-    sicd_path = out_dir / "sample.sicd"
+    try:
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cphd_path = out_dir / "sample.cphd"
+        sicd_path = out_dir / "sample.sicd"
 
-    t0 = time.perf_counter()
-    pulses = _make_synthetic_pulses(args.pulses, args.samples)
-    write_cphd(cphd_path, pulses)
-    t_cphd_w = time.perf_counter()
-    cphd_errors = validate_cphd(cphd_path)
-    pulses_rt, cphd_meta = read_cphd(cphd_path)
-    cphd_reader = open_phase_history(str(cphd_path))
-    sp_signal = np.asarray(cphd_reader.read_chip(), dtype=np.complex64)
-    sp_pvp = cphd_reader.read_pvp_array(0)
-    arp_max_err = float(np.max(np.abs(np.asarray(sp_pvp["TxPos"]) - pulses.arp_pos_ecef)))
-    cphd_sig_err = float(np.max(np.abs(pulses_rt.data - pulses.data)))
-    cphd_sp_err = float(np.max(np.abs(sp_signal - pulses.data)))
-    cphd_reader.close()
-    t_cphd_r = time.perf_counter()
+        t0 = time.perf_counter()
+        pulses = _make_synthetic_pulses(args.pulses, args.samples)
+        write_cphd(cphd_path, pulses)
+        t_cphd_w = time.perf_counter()
+        cphd_errors = validate_cphd(cphd_path)
+        pulses_rt, cphd_meta = read_cphd(cphd_path)
+        cphd_reader = open_phase_history(str(cphd_path))
+        try:
+            sp_signal = np.asarray(cphd_reader.read_chip(), dtype=np.complex64)
+            sp_pvp = cphd_reader.read_pvp_array(0)
+        finally:
+            cphd_reader.close()
+        arp_max_err = float(np.max(np.abs(np.asarray(sp_pvp["TxPos"]) - pulses.arp_pos_ecef)))
+        cphd_sig_err = float(np.max(np.abs(pulses_rt.data - pulses.data)))
+        cphd_sp_err = float(np.max(np.abs(sp_signal - pulses.data)))
+        t_cphd_r = time.perf_counter()
 
-    rng = np.random.default_rng(7)
-    img_in = (
-        rng.standard_normal((args.sicd_rows, args.sicd_cols), dtype=np.float32)
-        + 1j * rng.standard_normal((args.sicd_rows, args.sicd_cols), dtype=np.float32)
-    ).astype(np.complex64)
-    t_sicd_0 = time.perf_counter()
-    write_sicd(sicd_path, img_in)
-    t_sicd_w = time.perf_counter()
-    sicd_errors = validate_sicd(sicd_path)
-    img_rt, sicd_meta = read_sicd(sicd_path)
-    sicd_reader = open_complex(str(sicd_path))
-    sp_img = np.asarray(sicd_reader[:], dtype=np.complex64)
-    sicd_reader.close()
-    sicd_err = float(np.max(np.abs(img_rt - img_in)))
-    sicd_sp_err = float(np.max(np.abs(sp_img - img_in)))
-    t_end = time.perf_counter()
+        rng = np.random.default_rng(7)
+        img_in = (
+            rng.standard_normal((args.sicd_rows, args.sicd_cols), dtype=np.float32)
+            + 1j * rng.standard_normal((args.sicd_rows, args.sicd_cols), dtype=np.float32)
+        ).astype(np.complex64)
+        t_sicd_0 = time.perf_counter()
+        write_sicd(sicd_path, img_in)
+        t_sicd_w = time.perf_counter()
+        sicd_errors = validate_sicd(sicd_path)
+        img_rt, sicd_meta = read_sicd(sicd_path)
+        sicd_reader = open_complex(str(sicd_path))
+        try:
+            sp_img = np.asarray(sicd_reader[:], dtype=np.complex64)
+        finally:
+            sicd_reader.close()
+        sicd_err = float(np.max(np.abs(img_rt - img_in)))
+        sicd_sp_err = float(np.max(np.abs(sp_img - img_in)))
+        t_end = time.perf_counter()
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     summary: dict[str, Any] = {
         "cphd_path": str(cphd_path),

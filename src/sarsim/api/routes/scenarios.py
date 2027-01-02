@@ -4,11 +4,12 @@ from typing import Any
 
 import numpy as np
 import yaml
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from sarsim.api.store import (
     SCENARIOS_DIR,
+    build_composite_scene_mesh,
     list_scenario_presets,
     resolve_scene_file,
     validate_raw_scenario,
@@ -21,6 +22,19 @@ router = APIRouter()
 @router.get("/api/scenarios")
 def list_scenarios() -> dict[str, Any]:
     return {"scenarios": list_scenario_presets()}
+
+
+@router.get("/api/scenarios/{preset_id}/scene-mesh")
+def get_scenario_scene_mesh(
+    preset_id: str,
+    max_faces: int = Query(default=60_000, ge=1, le=200_000),
+) -> dict[str, Any]:
+    try:
+        return build_composite_scene_mesh(preset_id, max_faces=max_faces)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to build scene mesh: {exc}") from exc
 
 
 @router.get("/api/scenes/{name}")
@@ -92,6 +106,9 @@ async def validate_scenario_endpoint(request: Request) -> JSONResponse:
         elif isinstance(body_json, dict) and "scenario" in body_json:
             raw_payload = body_json["scenario"]
             check_paths = bool(body_json.get("check_paths", False))
+        elif isinstance(body_json, dict) and "check_paths" in body_json:
+            check_paths = bool(body_json["check_paths"])
+            raw_payload = {k: v for k, v in body_json.items() if k != "check_paths"}
         else:
             raw_payload = body_json
 

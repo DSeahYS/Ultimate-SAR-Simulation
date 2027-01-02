@@ -1,5 +1,7 @@
 import type {
+  HealthInfo,
   ImagingAlgorithm,
+  PolarizationMode,
   RunStage,
   RunStatusResponse,
   ScenarioPreset,
@@ -21,6 +23,13 @@ interface ScenarioFormProps {
   onChangePrfHz: (v: string) => void;
   algorithm: ImagingAlgorithm;
   onChangeAlgorithm: (v: ImagingAlgorithm) => void;
+  polarization?: PolarizationMode;
+  onChangePolarization?: (v: PolarizationMode) => void;
+  applyWindow?: boolean;
+  onChangeApplyWindow?: (v: boolean) => void;
+  applyAutofocus?: boolean;
+  onChangeApplyAutofocus?: (v: boolean) => void;
+  health?: HealthInfo | null;
   validation: ValidationState;
   onValidate: () => void;
   onRun: () => void;
@@ -42,6 +51,8 @@ const ALGOS: { id: ImagingAlgorithm; label: string }[] = [
   { id: "factorized_bp", label: "FBP" },
   { id: "pfa", label: "PFA" },
 ];
+
+const POLARIZATIONS: PolarizationMode[] = ["HH", "VV", "HV", "QUAD"];
 
 function findFieldError(
   errors: ValidationFieldError[],
@@ -66,6 +77,26 @@ function stageClass(stageId: RunStage, runStatus: RunStatusResponse | null, visi
   return "stage-pill";
 }
 
+function getImagingEngineLabel(
+  runStatus: RunStatusResponse | null,
+  health: HealthInfo | null | undefined,
+): string {
+  const backend = runStatus?.metrics?.imaging.backend?.toLowerCase();
+  if (backend) {
+    if (backend.includes("cuda") || backend.includes("gpu")) return "FastSAR CUDA";
+    if (backend.includes("cpu")) return "FastSAR CPU";
+    return `FastSAR ${backend.toUpperCase()}`;
+  }
+  const probe = health?.backends?.fastsar_cuda?.toLowerCase();
+  if (probe) {
+    if (/(unavail|not |missing|error|fail|false|cpu|none|off)/i.test(probe)) {
+      return "FastSAR CPU";
+    }
+    return "FastSAR CUDA";
+  }
+  return "FastSAR";
+}
+
 export function ScenarioForm({
   presets,
   selectedPresetId,
@@ -80,6 +111,13 @@ export function ScenarioForm({
   onChangePrfHz,
   algorithm,
   onChangeAlgorithm,
+  polarization = "HH",
+  onChangePolarization,
+  applyWindow = false,
+  onChangeApplyWindow,
+  applyAutofocus = false,
+  onChangeApplyAutofocus,
+  health = null,
   validation,
   onValidate,
   onRun,
@@ -96,23 +134,38 @@ export function ScenarioForm({
   const squintErr = findFieldError(errors, ["trajectory.waypoints"]);
 
   const matchedFields = new Set(
-    [freqErr, bwErr, prfErr, algoErr, squintErr].filter((x): x is ValidationFieldError => Boolean(x)).map((x) => x.field),
+    [freqErr, bwErr, prfErr, algoErr, squintErr]
+      .filter((x): x is ValidationFieldError => Boolean(x))
+      .map((x) => x.field),
   );
   const extraErrors = errors.filter((e) => !matchedFields.has(e.field));
 
   const isRunning =
     isStartingRun ||
-    (runStatus !== null && (runStatus.state === "queued" || runStatus.state === "trace" || runStatus.state === "rf" || runStatus.state === "imaging"));
+    (runStatus !== null &&
+      (runStatus.state === "queued" ||
+        runStatus.state === "trace" ||
+        runStatus.state === "rf" ||
+        runStatus.state === "imaging"));
 
   const totalEvents = runStatus
     ? Object.values(runStatus.bounce_counts).reduce((acc, v) => acc + v, 0)
     : 0;
 
+  const isSquintEditable = presetMeta?.trajectory_type === "airborne_spline";
+  const engineLabel = getImagingEngineLabel(runStatus, health);
+  const displayElapsedS =
+    runStatus?.state === "done"
+      ? (runStatus.metrics?.timing_s?.total ?? runStatus.elapsed_s)
+      : (runStatus?.elapsed_s ?? 0);
+
   return (
     <section className="panel">
       <div className="panel-header">
         <span className="panel-title">Scenario Controls</span>
-        <span className="panel-tag">{presetMeta?.mode ?? "spotlight"}</span>
+        <span className="panel-tag">
+          {presetMeta ? `${presetMeta.mode}${presetMeta.has_dem ? " · DEM" : ""}` : "spotlight"}
+        </span>
       </div>
       <div className="panel-body">
         <div className="field-group">
@@ -129,7 +182,7 @@ export function ScenarioForm({
           >
             {presets.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name} ({p.center_freq_ghz} GHz · {p.bandwidth_mhz} MHz)
+                {p.name} · {p.center_freq_ghz}G · {p.bandwidth_mhz}M
               </option>
             ))}
           </select>
@@ -148,10 +201,12 @@ export function ScenarioForm({
               className={`input-control${freqErr ? " input-error" : ""}`}
               value={freqGhz}
               onChange={(e) => onChangeFreqGhz(e.target.value)}
+              aria-invalid={Boolean(freqErr)}
+              aria-describedby={freqErr ? "error-freq" : undefined}
               data-testid="input-freq"
             />
             {freqErr && (
-              <div className="field-error-text" data-testid="error-freq">
+              <div id="error-freq" className="field-error-text" data-testid="error-freq">
                 {freqErr.field}: {freqErr.message}
               </div>
             )}
@@ -169,10 +224,12 @@ export function ScenarioForm({
               className={`input-control${bwErr ? " input-error" : ""}`}
               value={bandwidthMhz}
               onChange={(e) => onChangeBandwidthMhz(e.target.value)}
+              aria-invalid={Boolean(bwErr)}
+              aria-describedby={bwErr ? "error-bw" : undefined}
               data-testid="input-bw"
             />
             {bwErr && (
-              <div className="field-error-text" data-testid="error-bw">
+              <div id="error-bw" className="field-error-text" data-testid="error-bw">
                 {bwErr.field}: {bwErr.message}
               </div>
             )}
@@ -192,11 +249,20 @@ export function ScenarioForm({
               className={`input-control${squintErr ? " input-error" : ""}`}
               value={squintDeg}
               onChange={(e) => onChangeSquintDeg(e.target.value)}
-              disabled={presetMeta?.trajectory_type !== "airborne_spline"}
+              disabled={!isSquintEditable}
+              aria-invalid={Boolean(squintErr)}
+              aria-describedby={
+                squintErr ? "error-squint" : !isSquintEditable ? "hint-squint" : undefined
+              }
               data-testid="input-squint"
             />
+            {!isSquintEditable && presetMeta && (
+              <div id="hint-squint" className="field-hint">
+                Fixed by orbit
+              </div>
+            )}
             {squintErr && (
-              <div className="field-error-text">
+              <div id="error-squint" className="field-error-text">
                 {squintErr.field}: {squintErr.message}
               </div>
             )}
@@ -214,10 +280,12 @@ export function ScenarioForm({
               className={`input-control${prfErr ? " input-error" : ""}`}
               value={prfHz}
               onChange={(e) => onChangePrfHz(e.target.value)}
+              aria-invalid={Boolean(prfErr)}
+              aria-describedby={prfErr ? "error-prf" : undefined}
               data-testid="input-prf"
             />
             {prfErr && (
-              <div className="field-error-text" data-testid="error-prf">
+              <div id="error-prf" className="field-error-text" data-testid="error-prf">
                 {errors
                   .filter((e) => e.field === "waveform.prf_hz" || e.field === "trajectory.prf_hz")
                   .map((e) => `${e.field}: ${e.message}`)
@@ -229,8 +297,58 @@ export function ScenarioForm({
 
         <div className="field-group">
           <div className="field-label">
+            <span>Polarization</span>
+            <span className="field-unit">{polarization === "QUAD" ? "HH/HV/VH/VV" : "Single-pol"}</span>
+          </div>
+          <div className="pol-pills" role="group" aria-label="Polarization">
+            {POLARIZATIONS.map((pol) => (
+              <button
+                key={pol}
+                type="button"
+                className={`algo-pill${polarization === pol ? " active" : ""}`}
+                aria-pressed={polarization === pol}
+                onClick={() => onChangePolarization?.(pol)}
+                data-testid={`pol-${pol}`}
+              >
+                {pol}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="field-group">
+          <div className="field-label">
+            <span>Processing Options</span>
+            <span className="field-unit">IFP</span>
+          </div>
+          <div className="toggle-grid">
+            <button
+              type="button"
+              className={`option-toggle${applyWindow ? " active" : ""}`}
+              aria-pressed={applyWindow}
+              onClick={() => onChangeApplyWindow?.(!applyWindow)}
+              data-testid="toggle-window"
+            >
+              <span>Taylor -35dB</span>
+              <span className="option-indicator" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className={`option-toggle${applyAutofocus ? " active" : ""}`}
+              aria-pressed={applyAutofocus}
+              onClick={() => onChangeApplyAutofocus?.(!applyAutofocus)}
+              data-testid="toggle-autofocus"
+            >
+              <span>PGA Autofocus</span>
+              <span className="option-indicator" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        <div className="field-group">
+          <div className="field-label">
             <span>Imaging Algorithm</span>
-            <span className="field-unit">FastSAR CUDA</span>
+            <span className="field-unit" data-testid="imaging-engine-tag">{engineLabel}</span>
           </div>
           <div className="algo-pills" role="group" aria-label="Imaging algorithm">
             {ALGOS.map((a) => (
@@ -238,6 +356,7 @@ export function ScenarioForm({
                 key={a.id}
                 type="button"
                 className={`algo-pill${algorithm === a.id ? " active" : ""}`}
+                aria-pressed={algorithm === a.id}
                 onClick={() => onChangeAlgorithm(a.id)}
                 data-testid={`algo-${a.id}`}
               >
@@ -274,7 +393,11 @@ export function ScenarioForm({
         </div>
 
         {validation.kind === "valid" && (
-          <div className="banner banner-valid" data-testid="validation-valid">
+          <div
+            className="banner banner-valid"
+            aria-live="polite"
+            data-testid="validation-valid"
+          >
             <div className="banner-title">
               <span>VALIDATED · SCHEMA OK</span>
               <span>200</span>
@@ -294,30 +417,38 @@ export function ScenarioForm({
         )}
 
         {validation.kind === "invalid" && (
-          <div className="banner banner-invalid" data-testid="validation-invalid">
+          <div
+            className="banner banner-invalid"
+            role="alert"
+            data-testid="validation-invalid"
+          >
             <div className="banner-title">
               <span>VALIDATION FAILED ({errors.length})</span>
               <span>422</span>
             </div>
-            {extraErrors.length > 0
-              ? extraErrors.map((err, i) => (
-                  <div key={`${err.field}-${i}`} className="mono" style={{ fontSize: 10 }}>
-                    {err.field}: {err.message}
-                  </div>
-                ))
-              : (
-                  <div className="mono" style={{ fontSize: 10 }}>
-                    {errors.map((e) => e.field).join(", ")}
-                  </div>
-                )}
+            {extraErrors.length > 0 ? (
+              extraErrors.map((err, i) => (
+                <div key={`${err.field}-${i}`} className="mono" style={{ fontSize: 10 }}>
+                  {err.field}: {err.message}
+                </div>
+              ))
+            ) : (
+              <div className="mono" style={{ fontSize: 10 }}>
+                {errors.map((e) => e.field).join(", ")}
+              </div>
+            )}
           </div>
         )}
 
         <div className="section-divider">
           <div className="section-label">
             <span>Pipeline Stage</span>
-            <span className="mono" style={{ color: runStatus?.state === "done" ? "#6ee7b7" : "#a1a1aa" }}>
-              {runStatus ? `${runStatus.state.toUpperCase()} · ${runStatus.elapsed_s.toFixed(2)}s` : "IDLE"}
+            <span
+              className="mono"
+              aria-live="polite"
+              style={{ color: runStatus?.state === "done" ? "#6ee7b7" : "#cbd5e1" }}
+            >
+              {runStatus ? `${runStatus.state.toUpperCase()} · ${displayElapsedS.toFixed(2)}s` : "IDLE"}
             </span>
           </div>
           <div className="stage-track" data-testid="stage-track">
@@ -332,9 +463,11 @@ export function ScenarioForm({
             ))}
           </div>
           {runStatus?.error && (
-            <div className="banner banner-invalid" data-testid="run-error">
+            <div className="banner banner-invalid" role="alert" data-testid="run-error">
               <div className="banner-title">Run Error</div>
-              <div className="mono" style={{ fontSize: 10 }}>{runStatus.error}</div>
+              <div className="mono" style={{ fontSize: 10 }}>
+                {runStatus.error}
+              </div>
             </div>
           )}
         </div>

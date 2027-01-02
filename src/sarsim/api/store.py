@@ -73,13 +73,61 @@ def resolve_scene_file(name: str) -> Path:
     raise HTTPException(status_code=404, detail=f"Scene not found: {name!r}")
 
 
-def load_preset_scenario(preset_id: str) -> Any:
+def _resolve_preset_yaml(preset_id: str) -> Path:
     if not _SCENE_NAME_RE.fullmatch(preset_id) or ".." in preset_id:
         raise HTTPException(status_code=400, detail=f"Invalid preset: {preset_id!r}")
     preset_path = (SCENARIOS_DIR / f"{preset_id}.yaml").resolve()
     if not preset_path.is_relative_to(SCENARIOS_DIR.resolve()) or not preset_path.is_file():
         raise HTTPException(status_code=404, detail=f"Preset not found: {preset_id!r}")
+    return preset_path
+
+
+def load_preset_scenario(preset_id: str) -> Any:
+    preset_path = _resolve_preset_yaml(preset_id)
     return yaml.safe_load(preset_path.read_text(encoding="utf-8"))
+
+
+def build_composite_scene_mesh(preset_id: str, max_faces: int = 60_000) -> dict[str, Any]:
+    """Load and merge all transformed assets and DEM geometry for a preset scenario."""
+    preset_path = _resolve_preset_yaml(preset_id)
+    spec = load_scenario(preset_path, check_paths=True)
+    from sarsim.physics.scene_compile import build_scene_triangles
+
+    tris = build_scene_triangles(spec)
+    verts = np.asarray(tris.vertices, dtype=np.float64)
+    faces = np.asarray(tris.faces, dtype=np.int64)
+    normals = np.asarray(tris.normals, dtype=np.float64)
+    mat_idx = np.asarray(tris.material_idx, dtype=np.int64)
+    cap = max(1, int(max_faces))
+    if faces.shape[0] > cap:
+        sel = np.linspace(0, faces.shape[0] - 1, cap, dtype=int)
+        faces = faces[sel]
+        normals = normals[sel]
+        mat_idx = mat_idx[sel]
+        used_verts, inverse = np.unique(faces.ravel(), return_inverse=True)
+        verts = verts[used_verts]
+        faces = inverse.reshape(-1, 3)
+
+    bounds_min = np.min(verts, axis=0)
+    bounds_max = np.max(verts, axis=0)
+    center = 0.5 * (bounds_min + bounds_max)
+    radius = float(0.5 * np.linalg.norm(bounds_max - bounds_min))
+    return {
+        "preset_id": preset_id,
+        "stem": preset_id,
+        "name": spec.name,
+        "vertex_count": int(verts.shape[0]),
+        "face_count": int(faces.shape[0]),
+        "vertices": np.round(verts, 6).tolist(),
+        "faces": faces.astype(int).tolist(),
+        "normals": np.round(normals, 6).tolist(),
+        "material_names": list(tris.material_names),
+        "material_idx": mat_idx.astype(int).tolist(),
+        "bounds_min": np.round(bounds_min, 6).tolist(),
+        "bounds_max": np.round(bounds_max, 6).tolist(),
+        "center": np.round(center, 6).tolist(),
+        "radius": round(radius, 6),
+    }
 
 
 def resolve_raw_scenario_paths(raw: Any, base_dir: Path) -> Any:
@@ -155,13 +203,22 @@ def validate_raw_scenario(
 
 def compute_trajectory_preview_enu(spec: ScenarioSpec) -> dict[str, Any]:
     """Compute compact local ENU flight spline points and look vectors for Three.js."""
+    look_side = spec.trajectory.look_side or "right"
     try:
         if spec.trajectory.type in {"spaceborne_tle", "spaceborne_kepler"}:
             table = SpaceborneTrajectoryProvider().sample(spec)
         else:
             table = AirborneSplineTrajectoryProvider().sample(spec)
     except Exception:
-        return {"points_enu": [], "look_vectors_enu": [], "squint_deg": 0.0, "slant_range_m": 0.0}
+        return {
+            "points_enu": [],
+            "look_vectors_enu": [],
+            "squint_deg": 0.0,
+            "slant_range_m": 0.0,
+            "grazing_deg": 0.0,
+            "aim_point_ecef": None,
+            "look_side": look_side,
+        }
 
     from sarsim.trajectory._frames import ecef_to_enu, ecef_to_geodetic
 
@@ -184,6 +241,12 @@ def compute_trajectory_preview_enu(spec: ScenarioSpec) -> dict[str, Any]:
     else:
         squint_deg = 0.0
 
+    if slant_range_m > 0.0:
+        sin_graze = float(np.clip(arp_enu[mid, 2] / slant_range_m, -1.0, 1.0))
+        grazing_deg = float(math.degrees(math.asin(sin_graze)))
+    else:
+        grazing_deg = 0.0
+
     scale = 4.5 / slant_range_m if slant_range_m > 0.0 else 1.0
     n_pts = arp_enu.shape[0]
     idxs = np.linspace(0, n_pts - 1, min(n_pts, 25), dtype=int)
@@ -199,6 +262,9 @@ def compute_trajectory_preview_enu(spec: ScenarioSpec) -> dict[str, Any]:
         "look_vectors_enu": looks,
         "squint_deg": round(squint_deg, 2),
         "slant_range_m": round(slant_range_m, 2),
+        "grazing_deg": round(grazing_deg, 2),
+        "aim_point_ecef": [float(x) for x in aim.tolist()],
+        "look_side": look_side,
     }
 
 
@@ -234,6 +300,10 @@ def list_scenario_presets() -> list[dict[str, Any]]:
                 "primary_asset": asset_name,
                 "squint_deg": preview["squint_deg"],
                 "slant_range_m": preview["slant_range_m"],
+                "grazing_deg": preview["grazing_deg"],
+                "aim_point_ecef": preview["aim_point_ecef"],
+                "polarizations": list(spec.antenna.polarizations),
+                "has_dem": spec.scene.dem_path is not None,
                 "trajectory_preview": preview,
                 "spec": raw_dict,
             }
@@ -288,16 +358,20 @@ def load_run_state(run_id: str, run_dir: Path) -> dict[str, Any]:
     bounce_counts = status.get("bounce_counts") or (
         metrics.get("trace", {}).get("bounce_counts", {}) if metrics else {}
     )
+    state = status.get("state", "queued")
     return {
         "run_id": run_id,
-        "state": status.get("state", "queued"),
+        "state": state,
         "elapsed_s": round(elapsed_s, 3),
         "stage_timings_s": status.get("stage_timings_s", {}),
         "bounce_counts": bounce_counts,
         "metrics": metrics,
         "error": status.get("error"),
-        "has_sicd_preview": (run_dir / "image.sicd").is_file(),
+        "has_sicd_preview": (state == "done") and (run_dir / "image.sicd").is_file(),
         "has_bounce_layers": (run_dir / "bounces.npz").is_file(),
+        "has_quad_pol": (state == "done")
+        and (run_dir / "image_hv.sicd").is_file()
+        and (run_dir / "image_vv.sicd").is_file(),
     }
 
 

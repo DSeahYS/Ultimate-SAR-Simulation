@@ -25,6 +25,7 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Min-Db", "X-Max-Db", "X-Peak-Dbsm", "X-Shape", "X-Preview-Mode"],
     )
     app.include_router(health_router)
     app.include_router(scenarios_router)

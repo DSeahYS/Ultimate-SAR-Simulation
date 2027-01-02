@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiHttpError,
   fetchBounceLayers,
+  fetchCompositeSceneMesh,
   fetchHealth,
   fetchRunStatus,
   fetchScenarios,
@@ -15,10 +17,12 @@ import type {
   BounceLayersResponse,
   HealthInfo,
   ImagingAlgorithm,
+  PolarizationMode,
   RunStage,
   RunStatusResponse,
   ScenarioPreset,
   SceneMeshData,
+  SimulationOptions,
   TrajectoryPreview,
   ValidationState,
 } from "./types";
@@ -66,12 +70,20 @@ function shiftWaypointsForSquint(
       ],
     };
   });
+  if (preset.aim_point_ecef) {
+    baseTraj.aim_point_ecef = [...preset.aim_point_ecef];
+  }
   return baseTraj;
 }
 
-function previewForSquint(preset: ScenarioPreset | null, targetSquintDeg: number): TrajectoryPreview | null {
+function previewForSquint(
+  preset: ScenarioPreset | null,
+  targetSquintStr: string,
+): TrajectoryPreview | null {
   if (!preset) return null;
   const base = preset.trajectory_preview;
+  if (targetSquintStr.trim() === "") return base;
+  const targetSquintDeg = Number(targetSquintStr);
   if (
     preset.trajectory_type !== "airborne_spline" ||
     !Number.isFinite(targetSquintDeg) ||
@@ -109,6 +121,9 @@ function previewForSquint(preset: ScenarioPreset | null, targetSquintDeg: number
     look_vectors_enu: looks,
     squint_deg: clamped,
     slant_range_m: Math.hypot(rBroad, dNext),
+    grazing_deg: base.grazing_deg,
+    aim_point_ecef: base.aim_point_ecef,
+    look_side: base.look_side,
   };
 }
 
@@ -117,22 +132,28 @@ export function App() {
   const [presets, setPresets] = useState<ScenarioPreset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState<string>("");
   const [sceneMesh, setSceneMesh] = useState<SceneMeshData | null>(null);
+  const [sceneMeshError, setSceneMeshError] = useState<string | null>(null);
 
   const [freqGhz, setFreqGhz] = useState<string>("10");
   const [bandwidthMhz, setBandwidthMhz] = useState<string>("300");
   const [squintDeg, setSquintDeg] = useState<string>("0");
   const [prfHz, setPrfHz] = useState<string>("128");
   const [algorithm, setAlgorithm] = useState<ImagingAlgorithm>("bp");
+  const [polarization, setPolarization] = useState<PolarizationMode>("HH");
+  const [applyWindow, setApplyWindow] = useState<boolean>(false);
+  const [applyAutofocus, setApplyAutofocus] = useState<boolean>(false);
 
   const [validation, setValidation] = useState<ValidationState>({ kind: "idle" });
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatusResponse | null>(null);
   const [visitedStages, setVisitedStages] = useState<RunStage[]>([]);
   const [bounceLayers, setBounceLayers] = useState<BounceLayersResponse | null>(null);
+  const [bounceLayersError, setBounceLayersError] = useState<string | null>(null);
   const [isStartingRun, setIsStartingRun] = useState<boolean>(false);
   const [bootError, setBootError] = useState<string | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
+  const bootReqRef = useRef<number>(0);
 
   const selectedPreset = useMemo(
     () => presets.find((p) => p.id === selectedPresetId) ?? null,
@@ -148,11 +169,12 @@ export function App() {
     setValidation({ kind: "idle" });
   }, []);
 
-  useEffect(() => {
-    let active = true;
+  const loadBootstrap = useCallback(() => {
+    const reqId = ++bootReqRef.current;
+    setBootError(null);
     Promise.all([fetchHealth(), fetchScenarios()])
       .then(([h, list]) => {
-        if (!active) return;
+        if (reqId !== bootReqRef.current) return;
         setHealth(h);
         setPresets(list);
         const preferred = list.find((p) => p.id === "trihedral_spotlight") ?? list[0];
@@ -162,24 +184,43 @@ export function App() {
         }
       })
       .catch((err) => {
-        if (!active) return;
+        if (reqId !== bootReqRef.current) return;
         setBootError(err instanceof Error ? err.message : "Failed to initialize API connection");
       });
-    return () => {
-      active = false;
-    };
   }, [applyPresetFields]);
+
+  useEffect(() => {
+    loadBootstrap();
+    return () => {
+      bootReqRef.current += 1;
+    };
+  }, [loadBootstrap]);
 
   useEffect(() => {
     if (!selectedPreset) return;
     let active = true;
-    fetchSceneMesh(selectedPreset.primary_asset)
-      .then((m) => {
-        if (active) setSceneMesh(m);
+    setSceneMeshError(null);
+
+    fetchCompositeSceneMesh(selectedPreset.id)
+      .catch((err) => {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return fetchSceneMesh(selectedPreset.primary_asset);
+        }
+        throw err;
       })
-      .catch(() => {
-        if (active) setSceneMesh(null);
+      .then((m) => {
+        if (active) {
+          setSceneMesh(m);
+          setSceneMeshError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setSceneMesh(null);
+          setSceneMeshError(err instanceof Error ? err.message : "Failed to load scene mesh");
+        }
       });
+
     return () => {
       active = false;
     };
@@ -194,21 +235,84 @@ export function App() {
     [presets, applyPresetFields],
   );
 
+  const handleChangeFreqGhz = useCallback((v: string) => {
+    setFreqGhz(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
+  const handleChangeBandwidthMhz = useCallback((v: string) => {
+    setBandwidthMhz(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
+  const handleChangeSquintDeg = useCallback((v: string) => {
+    setSquintDeg(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
+  const handleChangePrfHz = useCallback((v: string) => {
+    setPrfHz(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
+  const handleChangeAlgorithm = useCallback((v: ImagingAlgorithm) => {
+    setAlgorithm(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
+  const handleChangePolarization = useCallback((v: PolarizationMode) => {
+    setPolarization(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
+  const handleChangeApplyWindow = useCallback((v: boolean) => {
+    setApplyWindow(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
+  const handleChangeApplyAutofocus = useCallback((v: boolean) => {
+    setApplyAutofocus(v);
+    setValidation({ kind: "idle" });
+  }, []);
+
   const buildPayload = useCallback((): Record<string, unknown> | null => {
     if (!selectedPreset) return null;
     const base = structuredClone(selectedPreset.spec) as unknown as Record<string, unknown>;
-    const freqNum = Number(freqGhz);
-    const bwNum = Number(bandwidthMhz);
-    const prfNum = Number(prfHz);
-    const squintNum = Number(squintDeg);
+    const freqRaw = freqGhz.trim();
+    const bwRaw = bandwidthMhz.trim();
+    const prfRaw = prfHz.trim();
+    const squintRaw = squintDeg.trim();
+
+    const freqNum = freqRaw === "" ? NaN : Number(freqRaw);
+    const bwNum = bwRaw === "" ? NaN : Number(bwRaw);
+    const prfNum = prfRaw === "" ? NaN : Number(prfRaw);
+    const squintNum = squintRaw === "" ? NaN : Number(squintRaw);
 
     const waveform = structuredClone(selectedPreset.spec.waveform);
-    waveform.center_freq_hz = Number.isFinite(freqNum) ? freqNum * 1e9 : freqGhz as unknown as number;
-    waveform.bandwidth_hz = Number.isFinite(bwNum) ? bwNum * 1e6 : bandwidthMhz as unknown as number;
-    waveform.prf_hz = Number.isFinite(prfNum) ? prfNum : prfHz as unknown as number;
+    waveform.center_freq_hz = Number.isFinite(freqNum) ? freqNum * 1e9 : (freqGhz as unknown as number);
+    waveform.bandwidth_hz = Number.isFinite(bwNum) ? bwNum * 1e6 : (bandwidthMhz as unknown as number);
+    waveform.prf_hz = Number.isFinite(prfNum) ? prfNum : (prfHz as unknown as number);
 
     const trajectory = shiftWaypointsForSquint(selectedPreset, squintNum);
-    trajectory.prf_hz = Number.isFinite(prfNum) ? prfNum : prfHz as unknown as number;
+    trajectory.prf_hz = Number.isFinite(prfNum) ? prfNum : (prfHz as unknown as number);
+
+    if (
+      selectedPreset.trajectory_type === "airborne_spline" &&
+      Number.isFinite(prfNum) &&
+      prfNum > 0 &&
+      Math.abs(prfNum - selectedPreset.prf_hz) > 1e-9
+    ) {
+      const rawWps = trajectory.waypoints;
+      let tSpan = selectedPreset.pulse_count / Math.max(selectedPreset.prf_hz, 1);
+      if (Array.isArray(rawWps) && rawWps.length >= 2) {
+        const t0 = (rawWps[0] as { time_s?: number }).time_s;
+        const t1 = (rawWps[rawWps.length - 1] as { time_s?: number }).time_s;
+        if (typeof t0 === "number" && typeof t1 === "number" && Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0) {
+          tSpan = t1 - t0;
+        }
+      }
+      trajectory.pulse_count = Math.max(8, Math.floor(tSpan * prfNum) + 1);
+    }
 
     const processing = structuredClone(selectedPreset.spec.processing);
     processing.algorithm = algorithm;
@@ -252,9 +356,18 @@ export function App() {
           if (st.has_bounce_layers) {
             fetchBounceLayers(activeRunId)
               .then((bl) => {
-                if (!stopped) setBounceLayers(bl);
+                if (!stopped) {
+                  setBounceLayers(bl);
+                  setBounceLayersError(null);
+                }
               })
-              .catch(() => undefined);
+              .catch((err) => {
+                if (!stopped) {
+                  setBounceLayersError(
+                    err instanceof Error ? err.message : "Failed to fetch bounce layers",
+                  );
+                }
+              });
           }
           return;
         }
@@ -284,9 +397,16 @@ export function App() {
     if (!payload) return;
     setIsStartingRun(true);
     setBounceLayers(null);
+    setBounceLayersError(null);
     setVisitedStages([]);
+    const options: SimulationOptions = {
+      polarization: polarization === "QUAD" ? "HH" : polarization,
+      quad_pol: polarization === "QUAD",
+      window: applyWindow,
+      autofocus: applyAutofocus,
+    };
     try {
-      const res = await startSimulationRun(payload);
+      const res = await startSimulationRun(payload, options);
       if (!res.ok) {
         setValidation({ kind: "invalid", errors: res.errors });
         return;
@@ -302,6 +422,7 @@ export function App() {
         error: null,
         has_sicd_preview: false,
         has_bounce_layers: false,
+        has_quad_pol: options.quad_pol,
       });
       setActiveRunId(res.runId);
     } catch (err) {
@@ -312,10 +433,10 @@ export function App() {
     } finally {
       setIsStartingRun(false);
     }
-  }, [buildPayload]);
+  }, [buildPayload, polarization, applyWindow, applyAutofocus]);
 
   const liveTrajectory = useMemo(
-    () => previewForSquint(selectedPreset, Number(squintDeg)),
+    () => previewForSquint(selectedPreset, squintDeg),
     [selectedPreset, squintDeg],
   );
 
@@ -341,7 +462,9 @@ export function App() {
             <span>API {health ? "ONLINE" : bootError ? "ERROR" : "CONNECTING"}</span>
           </div>
           <div className="status-chip">
-            <span className={`status-dot ${health?.gpu && !health.gpu.startsWith("NOT") ? "ok" : "warn"}`} />
+            <span
+              className={`status-dot ${health?.gpu && !health.gpu.startsWith("NOT") ? "ok" : "warn"}`}
+            />
             <span>{gpuShort}</span>
           </div>
           <div className="status-chip" title="ISCE3 (Apache-2.0, US EAR99 NLR)">
@@ -351,21 +474,47 @@ export function App() {
         </div>
       </header>
 
+      {bootError && (
+        <div className="boot-error-bar" role="alert" data-testid="boot-error-banner">
+          <span className="mono">API Bootstrap Error: {bootError}</span>
+          <div className="boot-error-actions">
+            <button type="button" className="btn-compact" onClick={loadBootstrap}>
+              Retry
+            </button>
+            <button
+              type="button"
+              className="btn-compact"
+              aria-label="Dismiss bootstrap error"
+              onClick={() => setBootError(null)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="workspace-grid">
         <ScenarioForm
           presets={presets}
           selectedPresetId={selectedPresetId}
           onSelectPreset={handleSelectPreset}
           freqGhz={freqGhz}
-          onChangeFreqGhz={setFreqGhz}
+          onChangeFreqGhz={handleChangeFreqGhz}
           bandwidthMhz={bandwidthMhz}
-          onChangeBandwidthMhz={setBandwidthMhz}
+          onChangeBandwidthMhz={handleChangeBandwidthMhz}
           squintDeg={squintDeg}
-          onChangeSquintDeg={setSquintDeg}
+          onChangeSquintDeg={handleChangeSquintDeg}
           prfHz={prfHz}
-          onChangePrfHz={setPrfHz}
+          onChangePrfHz={handleChangePrfHz}
           algorithm={algorithm}
-          onChangeAlgorithm={setAlgorithm}
+          onChangeAlgorithm={handleChangeAlgorithm}
+          polarization={polarization}
+          onChangePolarization={handleChangePolarization}
+          applyWindow={applyWindow}
+          onChangeApplyWindow={handleChangeApplyWindow}
+          applyAutofocus={applyAutofocus}
+          onChangeApplyAutofocus={handleChangeApplyAutofocus}
+          health={health}
           validation={validation}
           onValidate={handleValidate}
           onRun={handleRun}
@@ -381,12 +530,16 @@ export function App() {
           scenarioName={selectedPreset?.name ?? ""}
           squintDeg={liveTrajectory?.squint_deg ?? 0}
           slantRangeM={liveTrajectory?.slant_range_m ?? 0}
+          grazingDeg={liveTrajectory?.grazing_deg ?? selectedPreset?.grazing_deg ?? 0}
+          meshError={sceneMeshError}
         />
 
         <SicdViewer
           runId={activeRunId}
           runStatus={runStatus}
           bounceLayers={bounceLayers}
+          bounceLayersError={bounceLayersError}
+          selectedPolarization={polarization}
         />
       </main>
     </div>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import platform
 import sys
+import threading
 from functools import lru_cache
 from typing import Any
 
@@ -19,6 +20,7 @@ from sarsim.commands.doctor import (
 from sarsim.insar.isce3_bridge import probe_isce3
 
 router = APIRouter()
+_HEALTH_LOCK = threading.Lock()
 
 
 @lru_cache(maxsize=1)
@@ -47,6 +49,7 @@ def _health_payload_cached() -> dict[str, Any]:
 
 @router.get("/api/health")
 def get_health(refresh: bool = Query(default=False)) -> dict[str, Any]:
-    if refresh:
-        _collect_health_payload.cache_clear()
-    return _health_payload_cached()
+    with _HEALTH_LOCK:
+        if refresh:
+            _collect_health_payload.cache_clear()
+        return _health_payload_cached()

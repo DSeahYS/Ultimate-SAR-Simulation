@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
-from sarsim.api.preview import compute_bounce_layers, render_sicd_preview_png
+from sarsim.api.preview import (
+    compute_bounce_layers,
+    compute_sicd_inspection_grid,
+    render_sicd_preview_with_meta,
+)
 from sarsim.api.store import (
     REPO_ROOT,
     SCENARIOS_DIR,
@@ -21,6 +27,20 @@ from sarsim.api.store import (
 )
 
 router = APIRouter()
+_IN_PROGRESS_STATES = frozenset({"queued", "trace", "rf", "imaging"})
+
+
+def _ensure_sicd_ready(run_dir: Path, detail: str) -> None:
+    status_path = run_dir / "status.json"
+    if status_path.is_file():
+        try:
+            state = json.loads(status_path.read_text(encoding="utf-8")).get("state")
+        except (OSError, json.JSONDecodeError):
+            state = "queued"
+        if state in _IN_PROGRESS_STATES:
+            raise HTTPException(status_code=404, detail=detail)
+    if not (run_dir / "image.sicd").is_file():
+        raise HTTPException(status_code=404, detail=detail)
 
 
 @router.post("/api/runs", status_code=202)
@@ -49,14 +69,16 @@ async def create_run(request: Request) -> JSONResponse:
     run_id, run_dir = init_run_dir(spec, options)
     child_env = os.environ.copy()
     child_env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-    subprocess.Popen(
-        [sys.executable, "-m", "sarsim.api._runner", "--run-dir", str(run_dir)],
-        env=child_env,
-        cwd=str(REPO_ROOT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    stderr_log = run_dir / "runner_stderr.log"
+    with stderr_log.open("wb") as stderr_fh:
+        subprocess.Popen(
+            [sys.executable, "-m", "sarsim.api._runner", "--run-dir", str(run_dir)],
+            env=child_env,
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_fh,
+            start_new_session=True,
+        )
     return JSONResponse(
         status_code=202,
         content={"run_id": run_id, "state": "queued", "run_dir": str(run_dir)},
@@ -81,10 +103,9 @@ def get_sicd_preview(
     run_dir = validate_run_id(run_id)
     if not run_dir.is_dir():
         raise HTTPException(status_code=404, detail=f"Run not found: {run_id!r}")
-    if not (run_dir / "image.sicd").is_file():
-        raise HTTPException(status_code=404, detail="SICD preview not ready")
+    _ensure_sicd_ready(run_dir, "SICD preview not ready")
     try:
-        png_bytes = render_sicd_preview_png(
+        png_bytes, stats = render_sicd_preview_with_meta(
             run_dir, colormap=colormap, size=size, db_range=db_range
         )
     except ValueError as exc:
@@ -92,8 +113,27 @@ def get_sicd_preview(
     return Response(
         content=png_bytes,
         media_type="image/png",
-        headers={"Cache-Control": "public, max-age=3600"},
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "X-Min-Db": str(stats["min_db"]),
+            "X-Max-Db": str(stats["max_db"]),
+            "X-Peak-Dbsm": "" if stats["peak_dbsm"] is None else str(stats["peak_dbsm"]),
+            "X-Shape": f"{stats['shape'][0]}x{stats['shape'][1]}",
+            "X-Preview-Mode": str(stats["mode"]),
+        },
     )
+
+
+@router.get("/api/runs/{run_id}/sicd-grid")
+def get_sicd_grid(
+    run_id: str,
+    max_dim: int = Query(default=256, ge=16, le=512),
+) -> dict[str, Any]:
+    run_dir = validate_run_id(run_id)
+    if not run_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id!r}")
+    _ensure_sicd_ready(run_dir, "SICD grid not ready")
+    return compute_sicd_inspection_grid(run_dir, max_dim=max_dim)
 
 
 @router.get("/api/runs/{run_id}/bounce-layers")

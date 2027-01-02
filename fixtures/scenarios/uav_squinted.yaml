@@ -30,6 +30,7 @@ trajectory:
     - 3817384.6029
   pulse_count: 256
   prf_hz: 50.0
+  look_side: left
 waveform:
   type: lfm
   center_freq_hz: 9600000000.0

@@ -11,6 +11,7 @@ trajectory:
       position_ecef_m: [-2702319.0837, -4325491.3597, 3818246.2616]
   pulse_count: 256
   prf_hz: 128.0
+  look_side: left
 waveform:
   type: lfm
   center_freq_hz: 10.0e9

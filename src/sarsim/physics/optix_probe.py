@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,16 +17,27 @@ def has_functional_optix() -> tuple[bool, str]:
     env_path = os.environ.get("DRJIT_LIBOPTIX_PATH")
     if env_path:
         candidates.append(env_path)
-    candidates.extend(
-        [
-            "/usr/lib/wsl/lib/libnvoptix.so.1",
-            "/usr/lib/x86_64-linux-gnu/libnvoptix.so.1",
-            "libnvoptix.so.1",
-        ]
-    )
+    if sys.platform == "win32":
+        system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        candidates.extend(
+            [
+                str(Path(system_root) / "System32" / "nvoptix.dll"),
+                "nvoptix.dll",
+            ]
+        )
+        not_found_msg = "nvoptix.dll not found"
+    else:
+        candidates.extend(
+            [
+                "/usr/lib/wsl/lib/libnvoptix.so.1",
+                "/usr/lib/x86_64-linux-gnu/libnvoptix.so.1",
+                "libnvoptix.so.1",
+            ]
+        )
+        not_found_msg = "libnvoptix.so.1 not found"
     tried: list[str] = []
     for cand in candidates:
-        if cand.startswith("/") and not Path(cand).exists():
+        if Path(cand).is_absolute() and not Path(cand).exists():
             continue
         tried.append(cand)
         try:
@@ -36,7 +48,7 @@ def has_functional_optix() -> tuple[bool, str]:
         if hasattr(lib, "optixQueryFunctionTable"):
             return True, cand
         tried[-1] = f"{cand} (missing optixQueryFunctionTable)"
-    return False, "; ".join(tried) if tried else "libnvoptix.so.1 not found"
+    return False, "; ".join(tried) if tried else not_found_msg
 
 
 def _run_cmd(cmd: list[str]) -> tuple[int, str]:

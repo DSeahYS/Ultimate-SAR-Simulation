@@ -348,6 +348,276 @@ def test_bounce_layers_wall_ground_range(gpu_backend: SionnaRTBackend) -> None:
     assert abs(peak_r2 - r0) < 0.06
 
 
+def test_pol_basis_right_handed_and_zenith() -> None:
+    from sarsim.physics.diffraction import _pol_basis as diff_pol_basis
+    from sarsim.physics.polarimetry import _pol_basis as pol_pol_basis
+
+    dirs: list[np.ndarray] = [
+        np.array([1.0, 0.0, 0.0], dtype=np.float64),
+        np.array([1.0, 1.0, 1.0], dtype=np.float64) / math.sqrt(3.0),
+    ]
+    for uz_mag in (0.9985, 0.9995, 1.0):
+        xy = math.sqrt(max(1.0 - uz_mag * uz_mag, 0.0))
+        for sgn in (1.0, -1.0):
+            dirs.append(np.array([xy, 0.0, sgn * uz_mag], dtype=np.float64))
+            dirs.append(np.array([0.0, xy, sgn * uz_mag], dtype=np.float64))
+
+    for fn in (pol_pol_basis, diff_pol_basis):
+        for u in dirs:
+            u_n = u / float(np.linalg.norm(u))
+            h, v = fn(u_n)
+            assert np.allclose(np.linalg.norm(h), 1.0, atol=1.0e-12)
+            assert np.allclose(np.linalg.norm(v), 1.0, atol=1.0e-12)
+            assert abs(float(np.dot(h, u_n))) < 1.0e-12
+            assert abs(float(np.dot(v, u_n))) < 1.0e-12
+            assert abs(float(np.dot(h, v))) < 1.0e-12
+            assert np.allclose(np.cross(h, v), -u_n, atol=1.0e-12)
+
+
+@pytest.mark.gpu
+def test_offset_target_ray_launch(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.polarimetry import _pol_basis
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh, coherent_jones_sum
+
+    mesh = load_scene_mesh(BENCH_DIR / "flat_plate_1m.obj")
+    pec = get_material("pec")
+    u_hat = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    h_hat, v_hat = _pol_basis(u_hat)
+    r_m = 1000.0
+    th_peak = rcs_to_dbsm(flat_plate_rcs_m2(1.0, 1.0, WAVELENGTH_M))
+
+    for offset_m in (40.0, -40.0):
+        verts = mesh.vertices + np.array([0.0, 0.0, offset_m], dtype=np.float64)
+        scene = build_triangle_set_from_mesh(verts, mesh.faces, pec)
+        _, _, _, _, d_launch, _ = gpu_backend._make_ray_grid(
+            scene, np.zeros(3), u_hat, h_hat, v_hat, WAVELENGTH_M
+        )
+        assert d_launch == pytest.approx(offset_m + 2.0, abs=1.0e-9)
+        if offset_m < 0.0:
+            assert d_launch < 0.0
+
+        bounces = gpu_backend.trace_local_scene(
+            scene, (r_m * u_hat)[np.newaxis, :], FREQ_HZ, scene_center=np.zeros(3)
+        )
+        m1 = bounces.bounce_order == 1
+        assert np.any(m1)
+        pw = np.sum(np.abs(bounces.jones[m1]) ** 2, axis=(1, 2))
+        peak_r = float(bounces.slant_range_m[m1][int(np.argmax(pw))])
+        assert abs(peak_r - (r_m - offset_m)) < 0.06
+        s0 = coherent_jones_sum(bounces, FREQ_HZ, pulse_idx=0, bounce_order=1)
+        assert abs(rcs_to_dbsm(float(abs(s0[0, 0]) ** 2)) - th_peak) <= 1.5
+        assert abs(rcs_to_dbsm(float(abs(s0[1, 1]) ** 2)) - th_peak) <= 1.5
+
+
+@pytest.mark.gpu
+def test_large_extent_ray_eps_and_transverse_range_bins(gpu_backend: SionnaRTBackend) -> None:
+    from sarsim.physics.sionna_backend import build_triangle_set_from_mesh
+
+    # 45 deg tilted mirror (z=y, normal [0,-1,1]/sqrt(2)) reflects -z rays along -y
+    # to a vertical mirror at y=-6 m.
+    v_diag = np.array(
+        [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]],
+        dtype=np.float64,
+    )
+    f_diag = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    v_vert = np.array(
+        [[-0.5, -6.0, -0.5], [0.5, -6.0, -0.5], [0.5, -6.0, 0.5], [-0.5, -6.0, 0.5]],
+        dtype=np.float64,
+    )
+    f_vert = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64) + 4
+    transverse_scene = build_triangle_set_from_mesh(
+        np.vstack((v_diag, v_vert)), np.vstack((f_diag, f_vert)), get_material("pec")
+    )
+    r0 = 1000.0
+    b_tr = gpu_backend.trace_local_scene(
+        transverse_scene,
+        np.array([[0.0, 0.0, r0]], dtype=np.float64),
+        FREQ_HZ,
+        scene_center=np.zeros(3),
+    )
+    m3 = b_tr.bounce_order == 3
+    assert np.any(m3)
+    pw3 = np.sum(np.abs(b_tr.jones[m3]) ** 2, axis=(1, 2))
+    peak_r3 = float(b_tr.slant_range_m[m3][int(np.argmax(pw3))])
+    assert abs(peak_r3 - (r0 + 6.0)) < 0.1
+
+    # Compare dihedral double-bounce phase with and without a distant behind-LOS triangle
+    # (extent > 1000 m, triggering ray_eps = 1e-3 m and the 65536 range-bin cap).
+    mesh = load_scene_mesh(BENCH_DIR / "dihedral_1m.obj")
+    pec = get_material("pec")
+    u_dh = np.array([1.0, 1.0, 0.0], dtype=np.float64) / math.sqrt(2.0)
+    center = np.array([0.25, 0.25, 0.0], dtype=np.float64)
+    small_scene = build_triangle_set_from_mesh(mesh.vertices, mesh.faces, pec)
+
+    far_pt = center - 1000.0 * u_dh
+    v_far = np.array(
+        [far_pt, far_pt + np.array([0.05, 0.0, 0.0]), far_pt + np.array([0.0, 0.0, 0.05])],
+        dtype=np.float64,
+    )
+    f_far = np.array([[0, 1, 2]], dtype=np.int64) + mesh.vertices.shape[0]
+    large_scene = build_triangle_set_from_mesh(
+        np.vstack((mesh.vertices, v_far)), np.vstack((mesh.faces, f_far)), pec
+    )
+    arp = (r0 * u_dh + center)[np.newaxis, :]
+    b_small = gpu_backend.trace_local_scene(small_scene, arp, FREQ_HZ, scene_center=center)
+    b_large = gpu_backend.trace_local_scene(large_scene, arp, FREQ_HZ, scene_center=center)
+
+    def _ref_hh(bounces: object) -> complex:
+        from sarsim.contracts.types import BounceEventTable
+
+        assert isinstance(bounces, BounceEventTable)
+        mask = (bounces.pulse_idx == 0) & (bounces.bounce_order == 2)
+        assert np.any(mask)
+        delays = bounces.delay_s[mask] - (2.0 * r0 / C0)
+        return complex(
+            np.sum(bounces.jones[mask, 0, 0] * np.exp(-1j * 2.0 * math.pi * FREQ_HZ * delays))
+        )
+
+    hh_small = _ref_hh(b_small)
+    hh_large = _ref_hh(b_large)
+    assert abs(rcs_to_dbsm(abs(hh_small) ** 2) - rcs_to_dbsm(abs(hh_large) ** 2)) < 0.5
+    phase_diff = abs(float(np.angle(hh_large / hh_small)))
+    assert phase_diff < 0.05
+
+
+def test_ptd_fringe_finite_and_continuous_near_boundaries() -> None:
+    from sarsim.contracts.types import PlatformStateTable
+    from sarsim.physics.diffraction import WedgeEdge, evaluate_mec_edge_events
+    from sarsim.trajectory._frames import enu_basis, geodetic_to_ecef
+
+    def _make_states(arp_enu: np.ndarray) -> PlatformStateTable:
+        origin = geodetic_to_ecef(37.0, -122.0, 0.0)
+        rot = enu_basis(37.0, -122.0)
+        return PlatformStateTable(
+            timestamps_s=np.zeros(arp_enu.shape[0], dtype=np.float64),
+            arp_pos_ecef=origin[None, :] + arp_enu @ rot.T,
+            arp_vel_ecef=np.zeros_like(arp_enu),
+            attitude_quat=np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (arp_enu.shape[0], 1)),
+            aim_point_ecef=origin,
+        )
+
+    for n_wedge, n2 in (
+        (1.5, np.array([-1.0, 0.0, 0.0], dtype=np.float64)),
+        (2.0, np.array([0.0, -1.0, 0.0], dtype=np.float64)),
+    ):
+        edge = WedgeEdge(
+            p0_enu=np.array([0.0, 0.0, -0.5]),
+            p1_enu=np.array([0.0, 0.0, 0.5]),
+            n1=np.array([0.0, 1.0, 0.0]),
+            n2=n2,
+            n_wedge=n_wedge,
+            pec=True,
+        )
+        r0 = 500.0
+        phis = np.array([math.pi / 2.0 - 1.0e-5, math.pi / 2.0, math.pi / 2.0 + 1.0e-5])
+        arp_enu = np.column_stack((r0 * np.cos(phis), r0 * np.sin(phis), np.zeros_like(phis)))
+        states = _make_states(arp_enu)
+
+        ev_kp = evaluate_mec_edge_events([edge], states, FREQ_HZ, samples_per_wavelength=1.0)
+        ev_ptd = evaluate_mec_edge_events(
+            [edge],
+            states,
+            FREQ_HZ,
+            samples_per_wavelength=1.0,
+            include_stationary_phase=False,
+            ptd_fringe=True,
+        )
+        ev_ptd_default = evaluate_mec_edge_events(
+            [edge], states, FREQ_HZ, samples_per_wavelength=1.0, ptd_fringe=True
+        )
+        ev_sp = evaluate_mec_edge_events(
+            [edge],
+            states,
+            FREQ_HZ,
+            samples_per_wavelength=1.0,
+            include_stationary_phase=True,
+            ptd_fringe=True,
+        )
+        assert np.all(np.isfinite(ev_ptd.jones))
+        assert np.all(np.isfinite(ev_sp.jones))
+        assert np.allclose(ev_ptd_default.jones, ev_sp.jones, atol=1.0e-12)
+        assert np.allclose(ev_sp.jones, ev_ptd.jones * np.exp(0.25j * math.pi), atol=1.0e-12)
+
+        def _pulse_sums(ev: object) -> np.ndarray:
+            from sarsim.contracts.types import BounceEventTable
+
+            assert isinstance(ev, BounceEventTable)
+            out = np.zeros((3, 2, 2), dtype=np.complex128)
+            for p_i in range(3):
+                out[p_i] = np.sum(ev.jones[ev.pulse_idx == p_i], axis=0)
+            return out
+
+        s_kp = _pulse_sums(ev_kp)
+        s_ptd = _pulse_sums(ev_ptd)
+        jump_kp = float(np.max(np.abs(s_kp[2] - s_kp[0])))
+        jump_ptd_lr = float(np.max(np.abs(s_ptd[2] - s_ptd[0])))
+        jump_ptd_mid = float(np.max(np.abs(s_ptd[1] - s_ptd[0])))
+        assert jump_kp > 1.0
+        assert jump_ptd_lr < 0.01 * jump_kp
+        assert jump_ptd_mid < 0.01 * jump_kp
+
+
+@pytest.mark.gpu
+def test_passive_loss_clamp_weakref_cache_and_dem_merge(
+    gpu_backend: SionnaRTBackend, tmp_path: Path
+) -> None:
+    import gc
+    import weakref
+
+    from sarsim.physics.sionna_backend import (
+        build_scene_triangles,
+        build_triangle_set_from_mesh,
+        coherent_jones_sum,
+    )
+    from sarsim.schema.scenario import load_scenario
+
+    fp = load_scene_mesh(BENCH_DIR / "flat_plate_1m.obj")
+    lossless_mat = MaterialProperties(
+        id="zero_loss",
+        rel_permittivity_real=4.0,
+        rel_permittivity_imag=0.0,
+        conductivity_s_m=0.0,
+        rms_height_m=0.0,
+        correlation_length_m=1.0,
+        pec=False,
+    )
+
+    arp = np.array([[0.0, 0.0, 1000.0]], dtype=np.float64)
+    s_gain = build_triangle_set_from_mesh(fp.vertices, fp.faces, lossless_mat)
+    s_gain.eps_imag[:] = -5.0
+    s_gain.conductivity_s_m[:] = -2.0
+    s_zero = build_triangle_set_from_mesh(fp.vertices, fp.faces, lossless_mat)
+    j_gain = coherent_jones_sum(
+        gpu_backend.trace_local_scene(s_gain, arp, FREQ_HZ, scene_center=np.zeros(3)),
+        FREQ_HZ,
+        pulse_idx=0,
+        bounce_order=1,
+    )
+    ref = weakref.ref(s_gain)
+    del s_gain
+    gc.collect()
+    assert ref() is None
+
+    j_zero = coherent_jones_sum(
+        gpu_backend.trace_local_scene(s_zero, arp, FREQ_HZ, scene_center=np.zeros(3)),
+        FREQ_HZ,
+        pulse_idx=0,
+        bounce_order=1,
+    )
+    assert np.allclose(j_gain, j_zero, atol=1.0e-5)
+
+    dem_obj = tmp_path / "dem.obj"
+    dem_obj.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+    base = load_scenario(SCENARIO_DIR / "leo_spotlight.yaml")
+    base_tris = build_scene_triangles(base)
+    with_dem = base.model_copy(
+        update={"scene": base.scene.model_copy(update={"dem_path": dem_obj})}
+    )
+    merged = build_scene_triangles(with_dem)
+    assert merged.faces.shape[0] == base_tris.faces.shape[0] + 1
+    assert "dry_soil" in merged.material_names
+
+
 @pytest.mark.gpu
 def test_cli_benchmark_rcs_and_trace(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     rc = main(["benchmark-rcs", "--target", "all", "--rays-per-lambda", "4.0"])

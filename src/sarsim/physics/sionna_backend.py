@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import weakref
+
 import numpy as np
 
 from sarsim.contracts.types import BounceEventTable, PlatformStateTable
@@ -97,14 +99,17 @@ class SionnaRTBackend:
         else:
             self.backend_used = "mitsuba_optix" if self.optix_available else "drjit_cuda_bvh"
 
-        self._scene_cache_key: int | None = None
+        self._scene_cache_ref: weakref.ReferenceType[SceneTriangleSet] | None = None
         self._gpu_scene: _GpuSceneBuffers | None = None
 
     def _get_gpu_scene(self, scene: SceneTriangleSet) -> _GpuSceneBuffers:
-        key = id(scene)
-        if self._gpu_scene is None or self._scene_cache_key != key:
+        cached_scene = self._scene_cache_ref() if self._scene_cache_ref is not None else None
+        if cached_scene is None:
+            self._scene_cache_ref = None
+            self._gpu_scene = None
+        if self._gpu_scene is None or cached_scene is not scene:
             self._gpu_scene = _upload_scene(scene, use_optix=(self.backend_used == "mitsuba_optix"))
-            self._scene_cache_key = key
+            self._scene_cache_ref = weakref.ref(scene)
         return self._gpu_scene
 
     def _make_ray_grid(

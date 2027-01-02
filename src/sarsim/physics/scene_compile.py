@@ -25,7 +25,7 @@ _DIRECT_TRI_THRESHOLD = 64
 _BVH_LEAF_SIZE = 4
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class SceneTriangleSet:
     vertices: FloatArray
     faces: IntArray
@@ -192,7 +192,7 @@ def build_scene_triangles(scenario: ScenarioSpec) -> SceneTriangleSet:
         all_faces.append(faces)
         all_mat_idx.append(np.full(faces.shape[0], m_idx, dtype=np.int64))
 
-    if scenario.scene.dem_path is not None and not scenario.scene.assets:
+    if scenario.scene.dem_path is not None:
         dem = load_scene_mesh(scenario.scene.dem_path)
         m_idx = _register_material("dry_soil")
         all_verts.append(dem.vertices)
@@ -322,6 +322,10 @@ def _build_threaded_bvh(vertices: FloatArray, faces: IntArray) -> _ThreadedBVH:
 
     bmin_np = np.vstack(bmin_list).astype(np.float32)
     bmax_np = np.vstack(bmax_list).astype(np.float32)
+    neg_inf = np.float32(-np.inf)
+    pos_inf = np.float32(np.inf)
+    bmin_np = np.nextafter(np.nextafter(bmin_np, neg_inf), neg_inf)
+    bmax_np = np.nextafter(np.nextafter(bmax_np, pos_inf), pos_inf)
     return _ThreadedBVH(
         bmin_x=bmin_np[:, 0],
         bmin_y=bmin_np[:, 1],

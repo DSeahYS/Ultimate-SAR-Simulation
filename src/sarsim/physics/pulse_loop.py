@@ -51,8 +51,7 @@ def _make_ray_grid(
     us = rel @ u_hat
     h_min, h_max = float(np.min(hs)), float(np.max(hs))
     v_min, v_max = float(np.min(vs)), float(np.max(vs))
-    u_span = float(np.max(us) - np.min(us))
-    d_launch = max(u_span, 1.0) + 2.0
+    d_launch = float(np.max(us)) + 2.0
 
     ds = wavelength_m / rays_per_lambda
     w = max(h_max - h_min, ds)
@@ -122,11 +121,15 @@ def _trace_single_pulse(
     n_mats = len(scene.material_names)
 
     # Conservative two-way path-delta binning range around scene center.
-    u_half = max(float(np.max(np.abs(us_corners))), 0.5)
+    scene_extent = float(np.linalg.norm(scene.bounds_max - scene.bounds_min))
+    u_half = max(float(np.max(np.abs(us_corners))), 0.5 * scene_extent, 0.5)
     two_way_bin_m = 2.0 * range_bin_m
     delta_l_min = -2.0 * u_half * max(max_bounces, 2) - 2.0 * range_bin_m
     delta_l_max = 2.0 * u_half * max(max_bounces, 2) + 2.0 * range_bin_m
     n_range_bins = max(1, int(math.ceil((delta_l_max - delta_l_min) / two_way_bin_m)))
+    if n_range_bins > 65536:
+        two_way_bin_m = (delta_l_max - delta_l_min) / 65536.0
+        n_range_bins = 65536
     n_total_bins = n_mats * n_range_bins
 
     # Launch ray origins directly on GPU via arange.
@@ -166,8 +169,9 @@ def _trace_single_pulse(
     t_sum = dr.zeros(mi.Float, n_rays)
     active = dr.full(mi.Bool, True, n_rays)
 
-    scene_extent = float(np.linalg.norm(scene.bounds_max - scene.bounds_min))
-    ray_eps = max(2.0e-5, 1.0e-5 * scene_extent)
+    max_coord = float(np.max(np.abs(np.concatenate([scene.bounds_min, scene.bounds_max]))))
+    ulp_floor = 4.0 * float(np.finfo(np.float32).eps) * max_coord
+    ray_eps = max(min(max(2.0e-5, 1.0e-6 * scene_extent), 1.0e-3), ulp_floor)
     po_coeff = math.sqrt(math.pi) / wavelength_m
 
     out_p: list[int] = []
@@ -301,7 +305,7 @@ def _trace_single_pulse(
         rdx = krx
         rdy = kry
         rdz = krz
-        t_sum = t_sum_hit
+        t_sum = t_sum_hit + ray_eps * (nx * krx + ny * kry + nz * krz)
         active = hit_valid
 
     return out_p, out_b, out_d, out_r, out_j, out_m, out_pos

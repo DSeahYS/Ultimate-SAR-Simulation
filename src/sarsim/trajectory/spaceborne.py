@@ -65,6 +65,8 @@ def gmst_rad(epoch_utc: datetime, offsets_s: FloatArray) -> FloatArray:
 
 
 def _solve_kepler_eccentric_anomaly(mean_anomaly_rad: FloatArray, ecc: float) -> FloatArray:
+    if mean_anomaly_rad.size == 0:
+        return np.empty(mean_anomaly_rad.shape, dtype=np.float64)
     m_wrapped = np.mod(mean_anomaly_rad, 2.0 * np.pi)
     if ecc == 0.0:
         return np.asarray(m_wrapped, dtype=np.float64)
@@ -206,7 +208,7 @@ def _default_aim_point(
         else:
             nadir = -pos / np.linalg.norm(pos)
             vel = arp_vel_ecef[idx]
-            cross_right = np.cross(vel, nadir)
+            cross_right = np.cross(nadir, vel)
             cross_right /= np.linalg.norm(cross_right)
             look_dir = np.cos(angle_rad) * nadir + side_sign * np.sin(angle_rad) * cross_right
             look_dir /= np.linalg.norm(look_dir)
@@ -223,10 +225,10 @@ class SpaceborneTrajectoryProvider:
     def __init__(
         self,
         aim_point_ecef: FloatArray | None = None,
-        off_nadir_deg: float = 0.0,
-        look_side: Literal["left", "right"] = "right",
+        off_nadir_deg: float | None = None,
+        look_side: Literal["left", "right"] | None = None,
     ) -> None:
-        if off_nadir_deg < 0.0 or off_nadir_deg >= 89.0:
+        if off_nadir_deg is not None and (off_nadir_deg < 0.0 or off_nadir_deg >= 89.0):
             raise ValueError(f"off_nadir_deg must be in [0, 89), got {off_nadir_deg}")
         self._aim_point_ecef = (
             np.asarray(aim_point_ecef, dtype=np.float64) if aim_point_ecef is not None else None
@@ -259,6 +261,10 @@ class SpaceborneTrajectoryProvider:
             pos_itrs, vel_itrs = geo.frame_xyz_and_velocity(itrs)
             pos_ecef = np.asarray(pos_itrs.m, dtype=np.float64).T
             vel_ecef = np.asarray(vel_itrs.m_per_s, dtype=np.float64).T
+            if not (np.all(np.isfinite(pos_ecef)) and np.all(np.isfinite(vel_ecef))):
+                raise ValueError(
+                    "SGP4 propagation returned non-finite state (invalid or decayed TLE)"
+                )
             pos_eci = np.asarray(geo.position.m, dtype=np.float64).T
             vel_eci = np.asarray(geo.velocity.m_per_s, dtype=np.float64).T
             return timestamps, pos_ecef, vel_ecef, pos_eci, vel_eci
@@ -278,12 +284,28 @@ class SpaceborneTrajectoryProvider:
         timestamps, pos_ecef, vel_ecef, _pos_eci, _vel_eci = self.propagate_states(scenario)
         if self._aim_point_ecef is not None:
             aim_point = self._aim_point_ecef.copy()
+        elif scenario.trajectory.aim_point_ecef is not None:
+            aim_point = np.asarray(scenario.trajectory.aim_point_ecef, dtype=np.float64)
         else:
+            off_nadir = (
+                self._off_nadir_deg
+                if self._off_nadir_deg is not None
+                else (
+                    scenario.trajectory.off_nadir_deg
+                    if scenario.trajectory.off_nadir_deg is not None
+                    else 30.0
+                )
+            )
+            look_side: Literal["left", "right"] = (
+                self._look_side
+                if self._look_side is not None
+                else (scenario.trajectory.look_side or "right")
+            )
             aim_point = _default_aim_point(
                 pos_ecef,
                 vel_ecef,
-                self._off_nadir_deg,
-                self._look_side,
+                off_nadir,
+                look_side,
                 scenario.processing.mode,
             )
         quats = build_look_attitude_quaternions(pos_ecef, vel_ecef, aim_point)

@@ -21,7 +21,7 @@ def _pol_basis(u_hat: FloatArray) -> tuple[FloatArray, FloatArray]:
         y_ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
         h_hat = np.cross(y_ref, u_hat)
         h_hat /= float(np.linalg.norm(h_hat))
-        v_hat = np.cross(u_hat, h_hat)
+        v_hat = np.cross(h_hat, u_hat)
         v_hat /= float(np.linalg.norm(v_hat))
         return h_hat, v_hat
     h_hat = np.cross(u_hat, z_up)
@@ -161,8 +161,8 @@ def _fresnel_sp_gpu(
     """Evaluate Fresnel (R_s, R_p) via ``sionna.rt.utils`` with PEC override."""
     m_idx = dr.gather(mi.UInt32, bufs.mat_idx, tri_idx, active=hit_valid)
     eps_r = dr.gather(mi.Float, bufs.eps_real, m_idx, active=hit_valid)
-    eps_i = dr.gather(mi.Float, bufs.eps_imag, m_idx, active=hit_valid)
-    sigma = dr.gather(mi.Float, bufs.conductivity, m_idx, active=hit_valid)
+    eps_i = dr.maximum(dr.gather(mi.Float, bufs.eps_imag, m_idx, active=hit_valid), 0.0)
+    sigma = dr.maximum(dr.gather(mi.Float, bufs.conductivity, m_idx, active=hit_valid), 0.0)
     pec_flag = dr.gather(mi.Bool, bufs.is_pec, m_idx, active=hit_valid)
 
     eff_sigma = sigma + eps_i * (omega * EPS0)

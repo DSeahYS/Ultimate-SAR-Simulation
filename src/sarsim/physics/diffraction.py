@@ -34,7 +34,7 @@ def _pol_basis(u_hat: FloatArray) -> tuple[FloatArray, FloatArray]:
         y_ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
         h_hat = np.cross(y_ref, u_hat)
         h_hat /= float(np.linalg.norm(h_hat))
-        v_hat = np.cross(u_hat, h_hat)
+        v_hat = np.cross(h_hat, u_hat)
         v_hat /= float(np.linalg.norm(v_hat))
         return h_hat, v_hat
     h_hat = np.cross(u_hat, z_up)
@@ -366,12 +366,65 @@ def _wedge_basis(edge: WedgeEdge) -> tuple[FloatArray, FloatArray, FloatArray]:
     return np.asarray(t_hat, dtype=np.float64), np.asarray(u1_hat, dtype=np.float64), n1
 
 
+def _po_tan_term(beta: FloatArray, k_len: FloatArray) -> ComplexArray:
+    half = 0.5 * beta
+    cos_h = np.cos(half)
+    sin_h = np.sin(half)
+    f_val = _fresnel_transition(2.0 * k_len * (cos_h * cos_h))
+    near_sb = np.abs(cos_h) < 1.0e-7
+    safe_cos = np.where(near_sb, 1.0, cos_h)
+    regular = (sin_h / safe_cos) * f_val
+    if np.any(near_sb):
+        sgn = np.where(
+            np.abs(cos_h) < 1.0e-12,
+            -1.0,
+            np.where(sin_h * cos_h >= 0.0, 1.0, -1.0),
+        )
+        limit_val = (
+            sgn * np.sqrt(2.0 * math.pi * np.maximum(k_len, 0.0)) * np.exp(0.25j * math.pi)
+        )
+        return np.where(near_sb, limit_val, regular)
+    return regular
+
+
+def _po_edge_coefficients(
+    phi_i: float,
+    phi_s: float,
+    n_wedge: float,
+    k_len: float,
+    *,
+    reflection_s: complex,
+    reflection_p: complex,
+) -> tuple[complex, complex]:
+    prefactor = -np.exp(-0.25j * math.pi) / (2.0 * math.sqrt(2.0 * math.pi))
+    d_s = 0.0j
+    d_h = 0.0j
+    k_arr = np.array([k_len], dtype=np.float64)
+    faces = ((phi_i, phi_s),) if not (
+        (n_wedge - 1.0) * math.pi < phi_i < n_wedge * math.pi
+    ) else (
+        ((phi_i, phi_s), (n_wedge * math.pi - phi_i, n_wedge * math.pi - phi_s))
+        if 0.0 < phi_i < math.pi
+        else ((n_wedge * math.pi - phi_i, n_wedge * math.pi - phi_s),)
+    )
+    for fi, fs in faces:
+        if not (0.0 < fi < math.pi):
+            continue
+        t_m = complex(_po_tan_term(np.array([fs - fi], dtype=np.float64), k_arr).item())
+        t_p = complex(_po_tan_term(np.array([fs + fi], dtype=np.float64), k_arr).item())
+        d_s += complex(prefactor) * (t_m + complex(reflection_s) * t_p)
+        d_h += complex(prefactor) * (t_m + complex(reflection_p) * t_p)
+    return d_s, d_h
+
+
 def evaluate_mec_edge_events(
     edges: list[WedgeEdge],
     states: PlatformStateTable,
     center_freq_hz: float,
     *,
     samples_per_wavelength: float = 2.0,
+    include_stationary_phase: bool | None = None,
+    ptd_fringe: bool = False,
     origin_lat_deg: float | None = None,
     origin_lon_deg: float | None = None,
     origin_alt_m: float = 0.0,
@@ -409,6 +462,10 @@ def evaluate_mec_edge_events(
     out_pos: list[FloatArray] = []
 
     sqrt2 = math.sqrt(2.0)
+    use_stat_phase = (
+        bool(ptd_fringe) if include_stationary_phase is None else bool(include_stationary_phase)
+    )
+    phase_factor = np.exp(0.25j * math.pi) if use_stat_phase else 1.0 + 0.0j
 
     for edge in edges:
         t_hat, u1_hat, n1 = _wedge_basis(edge)
@@ -421,7 +478,7 @@ def evaluate_mec_edge_events(
         )
         sample_pos = p_origin[None, :] + s_coords[:, None] * t_hat[None, :]
         max_phi = edge.n_wedge * math.pi
-        amp_scale = sqrt2 * ds
+        amp_scale = sqrt2 * ds * phase_factor
 
         for p_idx in range(n_pulses):
             vecs = arp_enu[p_idx : p_idx + 1, :] - sample_pos
@@ -456,6 +513,17 @@ def evaluate_mec_edge_events(
                     reflection_s=edge.reflection_s,
                     reflection_p=edge.reflection_p,
                 )
+                if ptd_fringe:
+                    d_po_s, d_po_h = _po_edge_coefficients(
+                        phi_clamped,
+                        phi_clamped,
+                        edge.n_wedge,
+                        k_len,
+                        reflection_s=edge.reflection_s,
+                        reflection_p=edge.reflection_p,
+                    )
+                    d_s -= d_po_s
+                    d_h -= d_po_h
 
                 e_soft = (t_hat - u_dot_t * u_hat) / sin_beta
                 e_hard = np.cross(u_hat, e_soft)

@@ -12,7 +12,7 @@ Polarization = Literal["HH", "HV", "VH", "VV"]
 
 
 class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class KeplerianElements(_StrictModel):
@@ -38,6 +38,9 @@ class TrajectorySpec(_StrictModel):
     waypoints: list[Waypoint] | None = None
     pulse_count: int = Field(gt=0)
     prf_hz: float = Field(gt=0)
+    look_side: Literal["left", "right"] | None = None
+    off_nadir_deg: float | None = Field(default=None, ge=0.0, lt=89.0)
+    aim_point_ecef: tuple[float, float, float] | None = None
 
     @model_validator(mode="after")
     def _check_mode_fields(self) -> TrajectorySpec:
@@ -49,8 +52,12 @@ class TrajectorySpec(_StrictModel):
                 raise ValueError("tle_lines entries must be non-empty")
         if self.type == "spaceborne_kepler" and self.kepler is None:
             raise ValueError("kepler is required when type is 'spaceborne_kepler'")
-        if self.type == "airborne_spline" and (self.waypoints is None or len(self.waypoints) < 2):
-            raise ValueError("at least 2 waypoints are required when type is 'airborne_spline'")
+        if self.type == "airborne_spline":
+            if self.waypoints is None or len(self.waypoints) < 2:
+                raise ValueError("at least 2 waypoints are required when type is 'airborne_spline'")
+            for prev, curr in zip(self.waypoints, self.waypoints[1:], strict=False):
+                if curr.time_s <= prev.time_s:
+                    raise ValueError("waypoint time_s values must be strictly increasing")
         return self
 
 
@@ -61,6 +68,15 @@ class WaveformSpec(_StrictModel):
     pulse_duration_s: float = Field(gt=0)
     prf_hz: float = Field(gt=0)
     sample_rate_hz: float = Field(gt=0)
+    tx_power_w: float | None = Field(default=None, gt=0.0)
+
+    @model_validator(mode="after")
+    def _check_waveform_bounds(self) -> WaveformSpec:
+        if self.bandwidth_hz >= 2.0 * self.center_freq_hz:
+            raise ValueError("bandwidth_hz must be less than 2 * center_freq_hz")
+        if self.pulse_duration_s * self.prf_hz > 1.0:
+            raise ValueError("pulse_duration_s * prf_hz must be <= 1.0")
+        return self
 
 
 class AntennaSpec(_StrictModel):
@@ -93,6 +109,19 @@ class TransformSpec(_StrictModel):
     translation_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
     scale: float | tuple[float, float, float] = 1.0
+
+    @field_validator("scale")
+    @classmethod
+    def _positive_scale(
+        cls,
+        value: float | tuple[float, float, float],
+    ) -> float | tuple[float, float, float]:
+        if isinstance(value, tuple):
+            if any(v <= 0.0 for v in value):
+                raise ValueError("scale entries must be positive")
+        elif value <= 0.0:
+            raise ValueError("scale must be positive")
+        return value
 
 
 class SceneAsset(_StrictModel):
@@ -136,6 +165,17 @@ class ScenarioSpec(_StrictModel):
     rf: RFSpec
     scene: SceneSpec
     processing: ProcessingSpec
+
+    @model_validator(mode="after")
+    def _check_prf_consistency(self) -> ScenarioSpec:
+        traj_prf = self.trajectory.prf_hz
+        wf_prf = self.waveform.prf_hz
+        tol = 1e-6 * max(traj_prf, wf_prf, 1.0)
+        if abs(traj_prf - wf_prf) > tol:
+            raise ValueError(
+                f"trajectory.prf_hz ({traj_prf}) must match waveform.prf_hz ({wf_prf})"
+            )
+        return self
 
 
 class ScenarioValidationError(ValueError):

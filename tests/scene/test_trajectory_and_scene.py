@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 import pytest
 import tifffile
+from pydantic import ValidationError
 from scipy.spatial.transform import Rotation
 
 from sarsim.cli import main
@@ -21,6 +23,7 @@ from sarsim.scene import (
     save_mesh_obj,
     validate_trihedral_orthogonality,
 )
+from sarsim.scene.materials import MaterialProperties, effective_complex_permittivity
 from sarsim.schema.scenario import (
     AntennaSpec,
     KeplerianElements,
@@ -29,6 +32,7 @@ from sarsim.schema.scenario import (
     ScenarioSpec,
     SceneSpec,
     TrajectorySpec,
+    TransformSpec,
     WaveformSpec,
     Waypoint,
     load_scenario,
@@ -47,6 +51,7 @@ from sarsim.trajectory import (
     geodetic_to_ecef,
     gmst_rad,
 )
+from sarsim.trajectory.spaceborne import _solve_kepler_eccentric_anomaly
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "fixtures"
@@ -196,7 +201,8 @@ def test_airborne_spline_curved_and_linear() -> None:
                 ],
                 pulse_count=101,
                 prf_hz=10.0,
-            )
+            ),
+            "waveform": spec.waveform.model_copy(update={"prf_hz": 10.0}),
         }
     )
     lin_table, lin_acc = provider.sample_with_acceleration(lin_spec)
@@ -384,3 +390,239 @@ def test_cli_generate_trajectory_and_prepare_scene(
     err = capsys.readouterr().err
     for mat_id in DEFAULT_MATERIALS:
         assert mat_id in err
+
+
+def test_look_side_starboard_vs_port_sign() -> None:
+    leo_spec = load_scenario(FIXTURES_DIR / "scenarios" / "leo_spotlight.yaml")
+    right_tbl = SpaceborneTrajectoryProvider(off_nadir_deg=30.0, look_side="right").sample(leo_spec)
+    left_tbl = SpaceborneTrajectoryProvider(off_nadir_deg=30.0, look_side="left").sample(leo_spec)
+    mid = right_tbl.arp_pos_ecef.shape[0] // 2
+    pos = right_tbl.arp_pos_ecef[mid]
+    vel = right_tbl.arp_vel_ecef[mid]
+    nadir = -pos / np.linalg.norm(pos)
+    starboard = np.cross(nadir, vel)
+    starboard /= np.linalg.norm(starboard)
+    assert float(np.dot(right_tbl.aim_point_ecef - pos, starboard)) > 0.0
+    assert float(np.dot(left_tbl.aim_point_ecef - pos, starboard)) < 0.0
+
+    # Airborne: fly north at (37, -122, 1000) -> starboard is east.
+    lat0, lon0 = 37.0, -122.0
+    basis = enu_basis(lat0, lon0)
+    east, north = basis[:, 0], basis[:, 1]
+    p0 = enu_to_ecef(np.array([0.0, -100.0, 1000.0]), lat0, lon0, 0.0)
+    p1 = enu_to_ecef(np.array([0.0, 100.0, 1000.0]), lat0, lon0, 0.0)
+    base_uav = load_scenario(FIXTURES_DIR / "scenarios" / "uav_squinted.yaml")
+    wps = [
+        Waypoint(time_s=0.0, position_ecef_m=(float(p0[0]), float(p0[1]), float(p0[2]))),
+        Waypoint(time_s=2.0, position_ecef_m=(float(p1[0]), float(p1[1]), float(p1[2]))),
+    ]
+    uav_right = base_uav.model_copy(
+        update={
+            "trajectory": TrajectorySpec(
+                type="airborne_spline",
+                epoch=base_uav.trajectory.epoch,
+                waypoints=wps,
+                pulse_count=101,
+                prf_hz=50.0,
+                look_side="right",
+            )
+        }
+    )
+    uav_left = uav_right.model_copy(
+        update={"trajectory": uav_right.trajectory.model_copy(update={"look_side": "left"})}
+    )
+    air_provider = AirborneSplineTrajectoryProvider()
+    r_air = air_provider.sample(uav_right)
+    l_air = air_provider.sample(uav_left)
+    air_mid = r_air.arp_pos_ecef[r_air.arp_pos_ecef.shape[0] // 2]
+    assert float(np.dot(r_air.aim_point_ecef - air_mid, east)) > 900.0
+    assert float(np.dot(l_air.aim_point_ecef - air_mid, east)) < -900.0
+    assert abs(float(np.dot(r_air.aim_point_ecef - air_mid, north))) < 1e-2
+
+
+def test_roughen_multitriangle_tilted_plane_watertight() -> None:
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.6], [0.0, 2.0, 0.6]],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    mat = get_material("dry_soil")
+    rv1, rf1 = roughen_mesh(verts, faces, mat, seed=17, spacing_m=0.4)
+    rv2, rf2 = roughen_mesh(verts, faces, mat, seed=17, spacing_m=0.4)
+    assert np.array_equal(rv1, rv2)
+    assert np.array_equal(rf1, rf2)
+
+    edge_counts: Counter[tuple[int, int]] = Counter()
+    for a, b, c in rf1:
+        for u, v in ((int(a), int(b)), (int(b), int(c)), (int(c), int(a))):
+            edge_counts[(u, v) if u < v else (v, u)] += 1
+
+    counts = list(edge_counts.values())
+    assert max(counts) == 2
+    assert counts.count(2) > 0
+    # Verify outer boundary edges lie on the 4-edge perimeter (no interior seam cracks).
+    unrough_v, unrough_f = roughen_mesh(verts, faces, get_material("pec"), seed=17, spacing_m=0.4)
+    assert np.array_equal(unrough_v, verts)
+    assert np.array_equal(unrough_f, faces)
+    boundary_edges = [e for e, cnt in edge_counts.items() if cnt == 1]
+    assert len(boundary_edges) == 2 * int(np.ceil(2.0 / 0.4)) + 2 * int(
+        np.ceil(np.hypot(2.0, 0.6) / 0.4)
+    )
+
+
+def test_dem_utm_recentering_pixel_area_and_nodata(tmp_path: Path) -> None:
+    arr = np.arange(16, dtype=np.float64).reshape(4, 4)
+
+    # Large projected UTM coordinates recenter around (0, 0).
+    utm_path = tmp_path / "utm_dem.tif"
+    tifffile.imwrite(
+        utm_path,
+        arr,
+        extratags=[
+            (33550, "d", 3, (10.0, 10.0, 1.0), True),
+            (33922, "d", 6, (0.0, 0.0, 0.0, 500_000.0, 4_100_000.0, 0.0), True),
+            (34735, "H", 12, (1, 1, 0, 2, 1024, 0, 1, 1, 1025, 0, 1, 1), True),
+        ],
+    )
+    utm_mesh = load_scene_mesh(utm_path)
+    bbox_center_xy = 0.5 * (utm_mesh.bounds_min[:2] + utm_mesh.bounds_max[:2])
+    assert float(np.max(np.abs(bbox_center_xy))) < 1e-9
+    assert abs(float(utm_mesh.bounds_max[0] - utm_mesh.bounds_min[0]) - 30.0) < 1e-9
+
+    # Small projected coordinates with GTRasterTypeGeoKey=1 apply (+0.5*sx, -0.5*sy) shift.
+    area_path = tmp_path / "area_dem.tif"
+    tifffile.imwrite(
+        area_path,
+        arr,
+        extratags=[
+            (33550, "d", 3, (2.0, 4.0, 1.0), True),
+            (33922, "d", 6, (0.0, 0.0, 0.0, 10.0, 20.0, 0.0), True),
+            (34735, "H", 12, (1, 1, 0, 2, 1024, 0, 1, 1, 1025, 0, 1, 1), True),
+        ],
+    )
+    area_mesh = load_scene_mesh(area_path)
+    assert abs(float(area_mesh.vertices[0, 0]) - 11.0) < 1e-9
+    assert abs(float(area_mesh.vertices[0, 1]) - 18.0) < 1e-9
+
+    # GDAL_NODATA tag replaces nodata pixels with finite median (and 0.0 if all nodata).
+    nodata_arr = np.array([[10.0, 20.0], [30.0, -9999.0]], dtype=np.float32)
+    nodata_path = tmp_path / "nodata_dem.tif"
+    tifffile.imwrite(
+        nodata_path,
+        nodata_arr,
+        extratags=[(42113, "s", 6, "-9999\x00", True)],
+    )
+    nodata_mesh = load_scene_mesh(nodata_path)
+    assert np.all(np.isfinite(nodata_mesh.vertices[:, 2]))
+    assert abs(float(nodata_mesh.vertices[3, 2]) - 20.0) < 1e-9
+
+    all_nodata_path = tmp_path / "all_nodata_dem.tif"
+    tifffile.imwrite(
+        all_nodata_path,
+        np.full((2, 2), -9999.0, dtype=np.float32),
+        extratags=[(42113, "s", 6, "-9999\x00", True)],
+    )
+    all_nodata_mesh = load_scene_mesh(all_nodata_path)
+    assert np.all(all_nodata_mesh.vertices[:, 2] == 0.0)
+
+    # GDAL_NODATA encoded as bytes decodes cleanly before numeric parsing.
+    bytes_nodata_path = tmp_path / "bytes_nodata_dem.tif"
+    tifffile.imwrite(
+        bytes_nodata_path,
+        nodata_arr,
+        extratags=[(42113, "B", 6, b"-9999\x00", True)],
+    )
+    bytes_nodata_mesh = load_scene_mesh(bytes_nodata_path)
+    assert np.all(np.isfinite(bytes_nodata_mesh.vertices[:, 2]))
+    assert abs(float(bytes_nodata_mesh.vertices[3, 2]) - 20.0) < 1e-9
+
+    # GTRasterTypeGeoKey=1 without ModelTiepointTag must not apply pixel-is-area shift.
+    notie_path = tmp_path / "notie_area_dem.tif"
+    tifffile.imwrite(
+        notie_path,
+        arr,
+        extratags=[
+            (33550, "d", 3, (2.0, 4.0, 1.0), True),
+            (34735, "H", 12, (1, 1, 0, 2, 1024, 0, 1, 1, 1025, 0, 1, 1), True),
+        ],
+    )
+    notie_mesh = load_scene_mesh(notie_path)
+    bbox_center_notie = 0.5 * (notie_mesh.bounds_min[:2] + notie_mesh.bounds_max[:2])
+    assert float(np.max(np.abs(bbox_center_notie))) < 1e-9
+
+
+def test_kepler_empty_tle_nonfinite_schema_and_materials() -> None:
+    empty = _solve_kepler_eccentric_anomaly(np.empty(0, dtype=np.float64), ecc=0.2)
+    assert empty.shape == (0,)
+    assert empty.dtype == np.float64
+
+    bad_tle_spec = _kepler_scenario().model_copy(
+        update={
+            "trajectory": TrajectorySpec(
+                type="spaceborne_tle",
+                epoch=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
+                tle_lines=(
+                    "1 00000U 00000A   26001.00000000  .00000000  00000-0  00000-0 0    00",
+                    "2 00000   0.0000   0.0000 0000000   0.0000   0.0000  0.00000000    00",
+                ),
+                pulse_count=4,
+                prf_hz=1.0,
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        SpaceborneTrajectoryProvider().propagate_states(bad_tle_spec)
+
+    spec = _kepler_scenario()
+    with pytest.raises(ValidationError, match="prf_hz"):
+        ScenarioSpec.model_validate(
+            {
+                **spec.model_dump(),
+                "waveform": spec.waveform.model_copy(update={"prf_hz": 2.0}).model_dump(),
+            }
+        )
+    with pytest.raises(ValidationError, match="strictly increasing"):
+        TrajectorySpec(
+            type="airborne_spline",
+            epoch=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
+            waypoints=[
+                Waypoint(time_s=1.0, position_ecef_m=(0.0, 0.0, 0.0)),
+                Waypoint(time_s=1.0, position_ecef_m=(1.0, 0.0, 0.0)),
+            ],
+            pulse_count=2,
+            prf_hz=1.0,
+        )
+    with pytest.raises(ValidationError, match="bandwidth_hz"):
+        WaveformSpec(
+            type="lfm",
+            center_freq_hz=1e9,
+            bandwidth_hz=2e9,
+            pulse_duration_s=1e-6,
+            prf_hz=100.0,
+            sample_rate_hz=2.5e9,
+        )
+    with pytest.raises(ValidationError, match="pulse_duration_s"):
+        WaveformSpec(
+            type="lfm",
+            center_freq_hz=1e9,
+            bandwidth_hz=1e8,
+            pulse_duration_s=0.02,
+            prf_hz=100.0,
+            sample_rate_hz=2e8,
+        )
+    with pytest.raises(ValidationError, match="scale"):
+        TransformSpec(scale=(1.0, 0.0, 1.0))
+
+    with pytest.raises(ValueError, match="rel_permittivity_real"):
+        MaterialProperties(
+            id="bad",
+            rel_permittivity_real=0.5,
+            rel_permittivity_imag=0.0,
+            conductivity_s_m=0.0,
+            rms_height_m=0.0,
+            correlation_length_m=1.0,
+        )
+    mat = get_material("dry_soil")
+    eps_eff = effective_complex_permittivity(mat, 10e9)
+    assert eps_eff.real == mat.rel_permittivity_real
+    assert eps_eff.imag < -mat.rel_permittivity_imag

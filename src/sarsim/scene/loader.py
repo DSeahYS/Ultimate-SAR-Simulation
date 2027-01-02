@@ -84,13 +84,44 @@ def _dem_to_enu_mesh(path: Path, dem_spacing_m: float) -> LoadedMesh:
         page = tif.pages[0]
         if not isinstance(page, tifffile.TiffPage):
             raise TypeError(f"Expected TiffPage for DEM GeoTIFF, got {type(page)!r}")
-        dem = np.asarray(page.asarray(), dtype=np.float64)
+        raw_dem = page.asarray()
+        dem = np.asarray(raw_dem, dtype=np.float64)
         if dem.ndim != 2:
             raise ValueError(f"DEM GeoTIFF must be 2D, got shape {dem.shape}")
+
+        tags = page.tags
+        nodata_tag = tags.get(42113)  # GDAL_NODATA
+        if nodata_tag is not None:
+            raw_val = nodata_tag.value
+            raw_text = (
+                raw_val.decode("ascii", errors="ignore")
+                if isinstance(raw_val, (bytes, bytearray))
+                else str(raw_val)
+            )
+            raw_nodata = raw_text.strip().rstrip("\x00")
+            try:
+                parsed_nodata = float(raw_nodata)
+            except ValueError:
+                parsed_nodata = None
+            if parsed_nodata is not None:
+                if np.isnan(parsed_nodata):
+                    nodata_mask = np.isnan(dem)
+                else:
+                    if np.issubdtype(raw_dem.dtype, np.floating):
+                        typed_nodata = float(np.asarray(parsed_nodata, dtype=raw_dem.dtype))
+                    else:
+                        typed_nodata = parsed_nodata
+                    nodata_mask = np.isclose(dem, typed_nodata, rtol=0.0, atol=1e-12) | (
+                        dem == typed_nodata
+                    )
+                if np.any(nodata_mask):
+                    finite_valid = dem[(~nodata_mask) & np.isfinite(dem)]
+                    fill_value = float(np.median(finite_valid)) if finite_valid.size > 0 else 0.0
+                    dem = np.where(nodata_mask, fill_value, dem)
+
         if np.any(~np.isfinite(dem)):
             raise ValueError("DEM GeoTIFF contains NaN or Inf elevation values")
 
-        tags = page.tags
         scale_tag = tags.get(33550)  # ModelPixelScaleTag
         tie_tag = tags.get(33922)  # ModelTiepointTag
         geokey_tag = tags.get(34735)  # GeoKeyDirectoryTag
@@ -102,13 +133,15 @@ def _dem_to_enu_mesh(path: Path, dem_spacing_m: float) -> LoadedMesh:
             sx, sy = float(dem_spacing_m), float(dem_spacing_m)
 
         is_geographic = False
+        raster_type: int | None = None
         if geokey_tag is not None:
             gk = list(geokey_tag.value)
             # GeoKey entries are quadruplets after the 4-element header.
             for idx in range(4, len(gk) - 3, 4):
                 if gk[idx] == 1024 and gk[idx + 3] == 2:
                     is_geographic = True
-                    break
+                elif gk[idx] == 1025:
+                    raster_type = int(gk[idx + 3])
         elif scale_tag is not None and abs(sx) < 1e-2 and abs(sy) < 1e-2:
             is_geographic = True
 
@@ -120,8 +153,13 @@ def _dem_to_enu_mesh(path: Path, dem_spacing_m: float) -> LoadedMesh:
             j0 = (rows - 1) * 0.5
             x0, y0, z0 = 0.0, 0.0, 0.0
 
+        if tie_tag is not None and raster_type == 1:
+            x0 += 0.5 * sx
+            y0 -= 0.5 * sy
+
         if is_geographic:
-            lat0_rad = float(np.deg2rad(y0))
+            lat_center_deg = y0 - ((rows - 1) * 0.5 - j0) * sy
+            lat0_rad = float(np.deg2rad(lat_center_deg))
             sin_lat = float(np.sin(lat0_rad))
             cos_lat = float(np.cos(lat0_rad))
             w2 = 1.0 - WGS84_E2 * sin_lat * sin_lat
@@ -139,6 +177,9 @@ def _dem_to_enu_mesh(path: Path, dem_spacing_m: float) -> LoadedMesh:
 
     xs = origin_x + (np.arange(cols, dtype=np.float64) - i0) * dx_m
     ys = origin_y - (np.arange(rows, dtype=np.float64) - j0) * dy_m
+    if not is_geographic and (abs(origin_x) > 1e4 or abs(origin_y) > 1e4):
+        xs = xs - 0.5 * float(xs[0] + xs[-1])
+        ys = ys - 0.5 * float(ys[0] + ys[-1])
     xx, yy = np.meshgrid(xs, ys, indexing="xy")
     zz = dem + z0
     vertices = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel()))

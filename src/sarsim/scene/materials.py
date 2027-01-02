@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+
+_EPS0_F_M = 8.854187817e-12
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,6 +15,24 @@ class MaterialProperties:
     rms_height_m: float
     correlation_length_m: float
     pec: bool = False
+
+    def __post_init__(self) -> None:
+        if self.rel_permittivity_real < 1.0:
+            raise ValueError(
+                f"rel_permittivity_real must be >= 1.0, got {self.rel_permittivity_real}"
+            )
+        if self.rel_permittivity_imag < 0.0:
+            raise ValueError(
+                f"rel_permittivity_imag must be >= 0.0, got {self.rel_permittivity_imag}"
+            )
+        if self.conductivity_s_m < 0.0:
+            raise ValueError(f"conductivity_s_m must be >= 0.0, got {self.conductivity_s_m}")
+        if self.rms_height_m < 0.0:
+            raise ValueError(f"rms_height_m must be >= 0.0, got {self.rms_height_m}")
+        if self.correlation_length_m < 0.0:
+            raise ValueError(
+                f"correlation_length_m must be >= 0.0, got {self.correlation_length_m}"
+            )
 
 
 DEFAULT_MATERIALS: dict[str, MaterialProperties] = {
@@ -121,3 +142,12 @@ def get_material(material_id: str) -> MaterialProperties:
         valid = ", ".join(sorted(DEFAULT_MATERIALS))
         raise ValueError(f"Unknown material_id {material_id!r}. Valid materials: {valid}")
     return mat
+
+
+def effective_complex_permittivity(material: MaterialProperties, freq_hz: float) -> complex:
+    if freq_hz <= 0.0:
+        raise ValueError(f"freq_hz must be > 0, got {freq_hz}")
+    loss = material.rel_permittivity_imag + material.conductivity_s_m / (
+        2.0 * math.pi * freq_hz * _EPS0_F_M
+    )
+    return complex(material.rel_permittivity_real, -loss)

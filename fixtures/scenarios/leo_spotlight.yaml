@@ -7,6 +7,8 @@ trajectory:
     - "2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.49815350 12345"
   pulse_count: 256
   prf_hz: 1000.0
+  off_nadir_deg: 30.0
+  look_side: right
 waveform:
   type: lfm
   center_freq_hz: 9.6e9

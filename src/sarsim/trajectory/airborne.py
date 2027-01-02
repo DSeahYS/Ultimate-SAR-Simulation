@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
@@ -22,21 +24,23 @@ def _default_ground_aim(
     arp_pos_ecef: FloatArray,
     arp_vel_ecef: FloatArray,
     mode: str,
+    look_side: Literal["left", "right"] = "right",
 ) -> FloatArray:
     n = arp_pos_ecef.shape[0]
     indices = [n // 2] if mode in {"spotlight", "sliding_spotlight"} else list(range(n))
     aims = np.empty((len(indices), 3), dtype=np.float64)
+    side_sign = 1.0 if look_side == "right" else -1.0
     for out_i, idx in enumerate(indices):
         pos = arp_pos_ecef[idx]
         lat_deg, lon_deg, alt_m = ecef_to_geodetic(pos)
         basis = enu_basis(float(lat_deg), float(lon_deg))
         up = basis[:, 2]
         vel = arp_vel_ecef[idx]
-        right = np.cross(vel, -up)
+        right = np.cross(vel, up)
         right_norm = float(np.linalg.norm(right))
         if right_norm > 1e-9:
             right /= right_norm
-            offset = right * max(float(alt_m), 100.0)
+            offset = side_sign * right * max(float(alt_m), 100.0)
         else:
             offset = np.zeros(3, dtype=np.float64)
         ground_nadir = geodetic_to_ecef(float(lat_deg), float(lon_deg), 0.0)
@@ -97,8 +101,15 @@ class AirborneSplineTrajectoryProvider:
 
         if self._aim_point_ecef is not None:
             aim_point = self._aim_point_ecef.copy()
+        elif scenario.trajectory.aim_point_ecef is not None:
+            aim_point = np.asarray(scenario.trajectory.aim_point_ecef, dtype=np.float64)
         else:
-            aim_point = _default_ground_aim(pos_ecef, vel_ecef, scenario.processing.mode)
+            aim_point = _default_ground_aim(
+                pos_ecef,
+                vel_ecef,
+                scenario.processing.mode,
+                look_side=scenario.trajectory.look_side or "right",
+            )
 
         quats = build_look_attitude_quaternions(pos_ecef, vel_ecef, aim_point)
         table = PlatformStateTable(

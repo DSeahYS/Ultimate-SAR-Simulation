@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-import drjit as dr
-import mitsuba as mi
 import numpy as np
 from numpy.typing import NDArray
 from scipy.spatial.transform import Rotation
@@ -12,6 +10,18 @@ from scipy.spatial.transform import Rotation
 from sarsim.scene.loader import compute_face_normals, load_scene_mesh
 from sarsim.scene.materials import DEFAULT_MATERIALS, MaterialProperties
 from sarsim.schema.scenario import ScenarioSpec, TransformSpec
+
+dr: Any
+mi: Any
+try:
+    import drjit as _dr
+    import mitsuba as _mi
+
+    dr = _dr
+    mi = _mi
+except ImportError:
+    dr = None
+    mi = None
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int64]
@@ -90,9 +100,13 @@ class _GpuSceneBuffers:
 
 def _ensure_variant(allow_cpu: bool = False) -> str:
     """Ensure a CUDA polarized Mitsuba/Dr.Jit variant is active (no silent CPU fallback)."""
+    if dr is None or mi is None:
+        raise RuntimeError(
+            "Optional [physics] dependencies (drjit, mitsuba) are required for GPU ray tracing."
+        )
     cur = mi.variant()
     if cur is not None and cur.startswith("cuda_"):
-        return cur
+        return str(cur)
     if dr.has_backend(dr.JitBackend.CUDA):
         target = "cuda_ad_mono_polarized"
         try:
@@ -341,6 +355,10 @@ def _build_threaded_bvh(vertices: FloatArray, faces: IntArray) -> _ThreadedBVH:
 
 
 def _upload_scene(scene: SceneTriangleSet, use_optix: bool) -> _GpuSceneBuffers:
+    if dr is None or mi is None:
+        raise RuntimeError(
+            "Optional [physics] dependencies (drjit, mitsuba) are required to upload scenes to GPU."
+        )
     n_tris = int(scene.faces.shape[0])
     use_bvh = (not use_optix) and n_tris > _DIRECT_TRI_THRESHOLD
     if use_bvh:

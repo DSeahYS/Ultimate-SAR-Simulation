@@ -3,15 +3,28 @@ from __future__ import annotations
 import math
 from typing import Any
 
-import drjit as dr
-import mitsuba as mi
 import numpy as np
-import sionna.rt.utils as sutils
 from numpy.typing import NDArray
 
 from sarsim.contracts.types import BounceEventTable
 from sarsim.physics.analytical import C0, EPS0
 from sarsim.physics.scene_compile import FloatArray, SceneTriangleSet, _GpuSceneBuffers
+
+dr: Any
+mi: Any
+sutils: Any
+try:
+    import drjit as _dr
+    import mitsuba as _mi
+    import sionna.rt.utils as _sutils
+
+    dr = _dr
+    mi = _mi
+    sutils = _sutils
+except ImportError:
+    dr = None
+    mi = None
+    sutils = None
 
 
 def _pol_basis(u_hat: FloatArray) -> tuple[FloatArray, FloatArray]:

@@ -72,6 +72,8 @@ module = [
     "lxml.*",
     "skyfield.*",
     "sionna.*",
+    "drjit.*",
+    "mitsuba.*",
     "fastsar.*",
     "cupy.*",
     "jax.*",

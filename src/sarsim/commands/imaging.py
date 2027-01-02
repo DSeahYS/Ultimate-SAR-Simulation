@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -35,6 +36,21 @@ def _parse_grid_and_spacing(
     return grid_size, pixel_spacing
 
 
+def _sanitize_nonfinite(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_nonfinite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_nonfinite(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_nonfinite(v) for v in obj]
+    return obj
+
+
 def cmd_form_image(args: argparse.Namespace) -> int:
     from sarsim.imaging.fastsar_backend import FastSARBackend
 
@@ -46,26 +62,33 @@ def cmd_form_image(args: argparse.Namespace) -> int:
             for field, msg in exc.errors:
                 print(f"ERROR {field}: {msg}", file=sys.stderr)
             return 1
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     parsed = _parse_grid_and_spacing(args)
     if parsed is None:
         return 1
     grid_size, pixel_spacing = parsed
 
-    imager = FastSARBackend(
-        algorithm=args.algorithm,
-        mode=args.mode,
-        backend=str(args.backend),
-        window=bool(args.window),
-        require_gpu=bool(args.require_gpu),
-    )
-    _img, img_meta = imager.form_image_with_meta(
-        scenario,
-        Path(args.cphd),
-        Path(args.out),
-        grid_size=grid_size,
-        pixel_spacing_m=pixel_spacing,
-    )
+    try:
+        imager = FastSARBackend(
+            algorithm=args.algorithm,
+            mode=args.mode,
+            backend=str(args.backend),
+            window=bool(args.window),
+            require_gpu=bool(args.require_gpu),
+        )
+        _img, img_meta = imager.form_image_with_meta(
+            scenario,
+            Path(args.cphd),
+            Path(args.out),
+            grid_size=grid_size,
+            pixel_spacing_m=pixel_spacing,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(img_meta, indent=2))
     return 0
 
@@ -85,6 +108,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     scenario_json = out_dir / "scenario.json"
+    trajectory_npz = out_dir / "trajectory.npz"
     bounces_npz = out_dir / "bounces.npz"
     cphd_path = out_dir / "phase_history.cphd"
     sicd_path = out_dir / "image.sicd"
@@ -101,6 +125,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         print(f"ERROR trajectory.type: unsupported {spec.trajectory.type!r}", file=sys.stderr)
         return 1
+    np.savez(
+        trajectory_npz,
+        timestamps_s=platform_table.timestamps_s,
+        arp_pos_ecef=platform_table.arp_pos_ecef,
+        arp_vel_ecef=platform_table.arp_vel_ecef,
+        attitude_quat=platform_table.attitude_quat,
+        aim_point_ecef=platform_table.aim_point_ecef,
+    )
     t_traj = time.perf_counter()
 
     # Stage 2: GPU PO-SBR ray tracing.
@@ -187,6 +219,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "polarization": pol,
         "artifacts": {
             "scenario_json": str(scenario_json),
+            "trajectory_npz": str(trajectory_npz),
             "bounces_npz": str(bounces_npz),
             "phase_history_cphd": str(cphd_path),
             "image_sicd": str(sicd_path),
@@ -212,8 +245,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             "total": round(t_end - t_start, 4),
         },
     }
-    metrics_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(json.dumps(payload, indent=2))
+    payload = _sanitize_nonfinite(payload)
+    serialized = json.dumps(payload, indent=2, allow_nan=False)
+    metrics_json.write_text(serialized, encoding="utf-8")
+    print(serialized)
     return 0
 
 
@@ -229,23 +264,27 @@ def _parse_dem_arg(raw: str | None) -> str | float | None:
 def cmd_process_stack(args: argparse.Namespace) -> int:
     from sarsim.imaging.stack import run_process_stack
 
-    reg = None if args.register == "none" else str(args.register)
-    extent: tuple[float, float] | None = None
-    if args.extent is not None:
-        extent = (float(args.extent[0]), float(args.extent[1]))
-    res = run_process_stack(
-        [Path(p) for p in args.cphds],
-        Path(args.out),
-        product=args.product,
-        dem=_parse_dem_arg(args.dem),
-        geoid=args.geoid,
-        register=reg,
-        troposphere=str(args.troposphere),
-        spacing=args.spacing,
-        extent=extent,
-        backend=str(args.backend),
-        precision=str(args.precision),
-    )
+    try:
+        reg = None if args.register == "none" else str(args.register)
+        extent: tuple[float, float] | None = None
+        if args.extent is not None:
+            extent = (float(args.extent[0]), float(args.extent[1]))
+        res = run_process_stack(
+            [Path(p) for p in args.cphds],
+            Path(args.out),
+            product=args.product,
+            dem=_parse_dem_arg(args.dem),
+            geoid=args.geoid,
+            register=reg,
+            troposphere=str(args.troposphere),
+            spacing=args.spacing,
+            extent=extent,
+            backend=str(args.backend),
+            precision=str(args.precision),
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(res.to_dict(), indent=2))
     return 0
 
@@ -258,18 +297,22 @@ def cmd_autofocus(args: argparse.Namespace) -> int:
         return 1
     grid_size, pixel_spacing = parsed
 
-    res = run_autofocus(
-        Path(args.cphd),
-        Path(args.out),
-        mode=args.mode,
-        rounds=int(args.rounds),
-        grid_size=grid_size,
-        pixel_spacing_m=pixel_spacing,
-        window=bool(args.window),
-        backend=str(args.backend),
-        precision=str(args.precision),
-        metrics_json=Path(args.metrics_json) if args.metrics_json is not None else None,
-    )
+    try:
+        res = run_autofocus(
+            Path(args.cphd),
+            Path(args.out),
+            mode=args.mode,
+            rounds=int(args.rounds),
+            grid_size=grid_size,
+            pixel_spacing_m=pixel_spacing,
+            window=bool(args.window),
+            backend=str(args.backend),
+            precision=str(args.precision),
+            metrics_json=Path(args.metrics_json) if args.metrics_json is not None else None,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(res.to_dict(), indent=2))
     return 0
 
@@ -277,11 +320,15 @@ def cmd_autofocus(args: argparse.Namespace) -> int:
 def cmd_quality(args: argparse.Namespace) -> int:
     from sarsim.imaging.stack import estimate_rgiqe
 
-    report = estimate_rgiqe(
-        Path(args.sicd),
-        snr_db=args.snr_db,
-        cphd_path=Path(args.cphd) if args.cphd is not None else None,
-    )
+    try:
+        report = estimate_rgiqe(
+            Path(args.sicd),
+            snr_db=args.snr_db,
+            cphd_path=Path(args.cphd) if args.cphd is not None else None,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
     else:
@@ -295,6 +342,117 @@ def cmd_quality(args: argparse.Namespace) -> int:
             f"contrast={report.contrast:.3f} entropy={report.entropy:.3f} "
             f"sharpness={report.sharpness:.6f}"
         )
+    return 0
+
+
+def cmd_exploit(args: argparse.Namespace) -> int:
+    from PIL import Image
+
+    from sarsim.imaging.exploitation import (
+        compute_coherent_change_detection,
+        compute_color_subaperture_image,
+        compute_pauli_rgb,
+        nga_density_remap,
+    )
+    from sarsim.io.sicd_bus import read_sicd
+
+    try:
+        sicd_path = Path(args.sicd)
+        mode = str(args.mode)
+        out_path = (
+            Path(args.out)
+            if args.out is not None
+            else sicd_path.with_suffix(f".{mode}.png")
+        )
+        slc, _ = read_sicd(sicd_path)
+        summary: dict[str, Any]
+        if mode == "density":
+            png_arr = nga_density_remap(slc)
+            summary = {
+                "mode": mode,
+                "input": str(sicd_path),
+                "output": str(out_path),
+                "shape": list(png_arr.shape),
+                "min": int(np.min(png_arr)) if png_arr.size else 0,
+                "max": int(np.max(png_arr)) if png_arr.size else 0,
+                "mean": round(float(np.mean(png_arr)), 3) if png_arr.size else 0.0,
+            }
+        elif mode == "csi":
+            png_arr = compute_color_subaperture_image(slc, db_range=float(args.db_range))
+            summary = {
+                "mode": mode,
+                "input": str(sicd_path),
+                "output": str(out_path),
+                "shape": list(png_arr.shape),
+                "db_range": float(args.db_range),
+                "channel_means": [
+                    round(float(np.mean(png_arr[:, :, c])), 3) if png_arr.size else 0.0
+                    for c in range(3)
+                ],
+            }
+        elif mode == "pauli":
+            if args.sicd_hv is None or args.sicd_vv is None:
+                raise ValueError("--sicd-hv and --sicd-vv are required for --mode pauli")
+            hv_path = Path(args.sicd_hv)
+            vv_path = Path(args.sicd_vv)
+            hv, _ = read_sicd(hv_path)
+            vv, _ = read_sicd(vv_path)
+            vh = None
+            inputs = [str(sicd_path), str(hv_path), str(vv_path)]
+            if args.sicd_vh is not None:
+                vh_path = Path(args.sicd_vh)
+                vh, _ = read_sicd(vh_path)
+                inputs.append(str(vh_path))
+            png_arr = compute_pauli_rgb(slc, hv, vv, db_range=float(args.db_range), vh=vh)
+            summary = {
+                "mode": mode,
+                "inputs": inputs,
+                "output": str(out_path),
+                "shape": list(png_arr.shape),
+                "db_range": float(args.db_range),
+                "channel_means": [
+                    round(float(np.mean(png_arr[:, :, c])), 3) if png_arr.size else 0.0
+                    for c in range(3)
+                ],
+            }
+        elif mode == "ccd":
+            if args.sicd_sec is None:
+                raise ValueError("--sicd-sec is required for --mode ccd")
+            sec_path = Path(args.sicd_sec)
+            slc_sec, _ = read_sicd(sec_path)
+            coh, phase = compute_coherent_change_detection(
+                slc, slc_sec, window_size=int(args.window_size)
+            )
+            png_arr = np.clip(np.round(coh * 255.0), 0.0, 255.0).astype(np.uint8)
+            summary = {
+                "mode": mode,
+                "inputs": [str(sicd_path), str(sec_path)],
+                "output": str(out_path),
+                "shape": list(png_arr.shape),
+                "window_size": int(args.window_size),
+                "coherence_mean": round(float(np.mean(coh)), 4) if coh.size else 0.0,
+                "coherence_median": round(float(np.median(coh)), 4) if coh.size else 0.0,
+                "phase_mean_rad": (
+                    round(
+                        math.atan2(
+                            float(np.mean(np.sin(phase))),
+                            float(np.mean(np.cos(phase))),
+                        ),
+                        4,
+                    )
+                    if phase.size
+                    else 0.0
+                ),
+            }
+        else:
+            raise ValueError(f"Unsupported exploit mode: {mode!r}")
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(png_arr).save(out_path)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -459,3 +617,22 @@ def register_imaging_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p_q.add_argument("--snr-db", type=float, default=None, help="Optional explicit SNR [dB]")
     p_q.add_argument("--cphd", default=None, help="Optional source .cphd for Radiometry SNR")
     p_q.add_argument("--json", action="store_true", help="Emit JSON report")
+
+    p_exp = sub.add_parser(
+        "exploit",
+        help="Render SAR exploitation PNGs (density, CSI, Pauli, CCD) from SICD inputs",
+    )
+    p_exp.add_argument("--sicd", required=True, help="Primary input .sicd path (HH for pauli)")
+    p_exp.add_argument(
+        "--mode",
+        required=True,
+        choices=("density", "csi", "pauli", "ccd"),
+        help="Exploitation product mode",
+    )
+    p_exp.add_argument("--sicd-hv", default=None, help="HV .sicd path (required for pauli)")
+    p_exp.add_argument("--sicd-vv", default=None, help="VV .sicd path (required for pauli)")
+    p_exp.add_argument("--sicd-vh", default=None, help="Optional VH .sicd path for pauli")
+    p_exp.add_argument("--sicd-sec", default=None, help="Secondary .sicd path (required for ccd)")
+    p_exp.add_argument("--db-range", type=float, default=45.0, help="Display dynamic range [dB]")
+    p_exp.add_argument("--window-size", type=int, default=5, help="CCD boxcar window size [px]")
+    p_exp.add_argument("--out", default=None, help="Output PNG path")

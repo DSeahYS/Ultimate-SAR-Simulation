@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from sarsim.imaging.exploitation import (
+    compute_coherent_change_detection,
+    compute_color_subaperture_image,
+    compute_pauli_rgb,
+    nga_density_remap,
+)
 from sarsim.imaging.fastsar_backend import (
     CollectionMode,
     FastSARBackend,
@@ -43,12 +49,16 @@ __all__ = [
     "StackProduct",
     "StackResult",
     "compute_calibrated_rcs_dbsm",
+    "compute_coherent_change_detection",
     "compute_coherent_gain",
+    "compute_color_subaperture_image",
     "compute_ground_axes",
+    "compute_pauli_rgb",
     "estimate_rgiqe",
     "extract_ipr_cuts",
     "is_torchsar_available",
     "measure_ipr",
+    "nga_density_remap",
     "require_torchsar",
     "run_autofocus",
     "run_process_stack",

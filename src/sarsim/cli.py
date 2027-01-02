@@ -36,6 +36,7 @@ from sarsim.commands.doctor import (
     _probe_module,
     _probe_optix,
 )
+from sarsim.commands.imaging import cmd_exploit
 
 _DISPATCH: dict[str, Callable[[argparse.Namespace], int]] = {
     "doctor": cmd_doctor,
@@ -50,6 +51,7 @@ _DISPATCH: dict[str, Callable[[argparse.Namespace], int]] = {
     "process-stack": cmd_process_stack,
     "autofocus": cmd_autofocus,
     "quality": cmd_quality,
+    "exploit": cmd_exploit,
     "run": cmd_run,
     "generate-dataset": cmd_generate_dataset,
 }

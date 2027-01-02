@@ -6,7 +6,7 @@ A modular, GPU-accelerated Synthetic Aperture Radar (SAR) simulator standardized
 
 ![SARSIM Coherent PO-SBR, FastSAR, and ISCE3 Workbench](docs/assets/pr06/ui_run_complete.png)
 
-> **68/68 GPU pytest** · **54/54 CPU CI** · **6 Vitest** · **1 Playwright smoke** · **61 live verification captures** · **11.4 ms** exact `1024x1024` backprojection on RTX 5080 (`sm_120`) · **0.000 dB** flat-plate & dihedral boresight error · **1.5 mm** end-to-end trihedral localization · **0** GPL packages in core runtime.
+> **102/102 pytest** (**101** GPU/CPU + **1** ISCE3 CUDA) · **85/85 CPU CI** · **13 Vitest** · **1 Playwright smoke** · **66 live verification captures** · **12.31 s** end-to-end quad-pol run (`0.3 mm` localization, `RNIIRS 6.62`) · **0** GPL packages in core runtime.
 
 ---
 
@@ -59,6 +59,18 @@ flowchart LR
 ---
 
 ## Visual Showcase
+
+### v3 Accuracy Remediation, Org-Backed Exploitation & Aerospace Workbench (`v3-01`)
+
+Clean-room implementations referenced from **NGA `sarpy` / `sarkit`**, **ESA SNAP / DLR PolSARpro**, **UK MoD `dstl/sarcastic`**, and **NASA JPL `isce3`**, paired with an aerospace workbench inspired by **Palantir Blueprint**, **NASA OpenMCT**, **Capella Console**, **Umbra Canopy**, and **Rerun**.
+
+| Composite 3D LEO Scene (`leo_spotlight · 5 tris`) | NGA Mangis Density Remap (`amplitude_to_density`) |
+| :---: | :---: |
+| ![LEO composite 3D scene](docs/assets/v3/ui_leo_composite.png) | ![NGA Density Remap](docs/assets/v3/ui_exploitation_density.png) |
+| **NGA Color Subaperture Imaging (CSI RGB)** | **Quad-Pol Pauli RGB + Crosshair Inspector** |
+| ![CSI RGB](docs/assets/v3/ui_exploitation_csi.png) | ![Pauli RGB and inspector](docs/assets/v3/ui_exploitation_pauli.png) |
+| **Oversampled 1D IPR Cuts (`-13.26 dB` ref)** | |
+| ![IPR cuts dual curves](docs/assets/v3/ui_ipr_cuts.png) | |
 
 ### `FastSAR 1.0.1` Stack InSAR, Autofocus & RGIQE (`v2-03`)
 
@@ -249,8 +261,8 @@ For VS Code / Dev Containers, open the repository and reopen in container using 
 ## CI & Verification Gates
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pushes to `main` and every pull request:
-- **`python-cpu`:** `uv sync --frozen --extra api --extra dev`, `ruff check src tests scripts`, `mypy src`, `scripts/check_licenses.py`, and `pytest -m "not gpu and not isce3"` (**54/54 CPU CI**).
-- **`web`:** `npm --prefix apps/web ci`, `npm --prefix apps/web run build`, and `npm --prefix apps/web test` (**6 Vitest** unit tests).
+- **`python-cpu`:** `uv sync --frozen --extra api --extra dev`, `ruff check src tests scripts`, `mypy src`, `scripts/check_licenses.py`, and `pytest -m "not gpu and not isce3"` (**85/85 CPU CI**).
+- **`web`:** `npm --prefix apps/web ci`, `npm --prefix apps/web run build`, and `npm --prefix apps/web test` (**13 Vitest** unit tests).
 
 Local full-stack checks (including RTX 5080 GPU and optional `isce3_env` tests):
 
@@ -265,7 +277,7 @@ npm --prefix apps/web test
 npm --prefix apps/web run test:e2e
 ```
 
-Current status: **68/68 GPU pytest** · **54/54 CPU CI** · **6 Vitest** · **1 Playwright smoke** (including live `isce3.cuda.signal.Crossmul` + `ICU` execution on RTX 5080).
+Current status: **102/102 pytest** (**101** GPU/CPU + **1** ISCE3 CUDA) · **85/85 CPU CI** · **13 Vitest** · **1 Playwright smoke** (including live `isce3.cuda.signal.Crossmul` + `ICU` execution on RTX 5080).
 
 ---
 

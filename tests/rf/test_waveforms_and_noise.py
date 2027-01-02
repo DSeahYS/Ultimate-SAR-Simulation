@@ -26,6 +26,7 @@ from sarsim.rf.channel import (
     RFChannelEngine,
     compute_bistatic_delay_s,
     compute_monostatic_delay_s,
+    compute_rre_amplitude_scale,
 )
 from sarsim.rf.noise import (
     K_BOLTZMANN,
@@ -33,6 +34,7 @@ from sarsim.rf.noise import (
     add_thermal_noise,
     generate_flicker_phase_noise,
     inject_rfi_tones,
+    inject_rfi_tones_fx,
     thermal_noise_power_w,
 )
 from sarsim.rf.waveforms import (
@@ -432,3 +434,240 @@ def test_fers_adapter_missing_binary_guidance(
     assert rc != 0
     err = capsys.readouterr().err
     assert "stpaine/FERS" in err
+
+
+def test_lfm_matched_filter_zero_phase_odd_nlin_even_oversample() -> None:
+    bw = 100.0e6
+    dur = 1.28e-6
+    fs = 100.0e6
+    _, chirp = generate_lfm_chirp(bw, dur, fs)
+    assert (chirp.size + chirp.size - 1) % 2 == 1
+
+    lags, prof = lfm_matched_filter(chirp, chirp, oversample=4)
+    zero_idx = int(np.argmin(np.abs(lags)))
+    assert lags[zero_idx] == 0.0
+    assert abs(prof[zero_idx] - 1.0) < 1e-10
+    assert abs(float(np.angle(prof[zero_idx]))) < 1e-10
+    for offset in (1, 2, 3, 4, 7, 13):
+        lhs = prof[zero_idx - offset]
+        rhs = prof[zero_idx + offset]
+        assert abs(lhs - np.conj(rhs)) < 1e-10
+
+
+def test_inject_rfi_tones_fx_exact_bin_and_parseval() -> None:
+    n_pulses = 16
+    n_samples = 256
+    fx0_hz = 9.5e9
+    fx_step_hz = 1.0e6
+    fc_hz = fx0_hz + 128.0 * fx_step_hz
+    ts = np.arange(n_pulses, dtype=np.float64) / 1000.0
+    noise_w = 1.0e-12
+    inr_db = 20.0
+    bin_target = 100
+    f_tone = fx0_hz + bin_target * fx_step_hz
+    tone = RfiTone(freq_offset_hz=f_tone - fc_hz, inr_db=inr_db, phase_rad=0.37)
+
+    out = inject_rfi_tones_fx(
+        np.zeros((n_pulses, n_samples), dtype=np.complex128),
+        fx0_hz=fx0_hz,
+        fx_step_hz=fx_step_hz,
+        center_freq_hz=fc_hz,
+        timestamps_s=ts,
+        tones=[tone],
+        noise_power_w=noise_w,
+        seed=5,
+    )
+    mag = np.abs(out)
+    assert np.all(mag[:, bin_target] > 0.0)
+    assert float(np.max(np.delete(mag, bin_target, axis=1))) == 0.0
+
+    p_expected = noise_w * (10.0 ** (inr_db / 10.0))
+    p_meas = float(np.mean(np.abs(out) ** 2))
+    assert math.isclose(p_meas, p_expected, rel_tol=1e-12)
+
+    expected_wave = math.sqrt(p_expected * n_samples) * np.exp(
+        1j * (2.0 * math.pi * f_tone * ts + tone.phase_rad)
+    )
+    assert np.allclose(out[:, bin_target], expected_wave, rtol=1e-12, atol=1e-18)
+
+    range_prof = np.abs(np.fft.ifft(out[0], n=n_samples))
+    assert np.allclose(range_prof, range_prof[0], rtol=1e-12)
+
+    nb_tone = RfiTone(freq_offset_hz=0.0, inr_db=10.0, bandwidth_hz=20.0 * fx_step_hz)
+    nb_out = inject_rfi_tones_fx(
+        np.zeros((128, n_samples), dtype=np.complex128),
+        fx0_hz=fx0_hz,
+        fx_step_hz=fx_step_hz,
+        center_freq_hz=fc_hz,
+        timestamps_s=np.arange(128, dtype=np.float64) / 1000.0,
+        tones=[nb_tone],
+        noise_power_w=noise_w,
+        seed=19,
+    )
+    nb_power = float(np.mean(np.abs(nb_out) ** 2))
+    nb_expected = noise_w * (10.0 ** (10.0 / 10.0))
+    assert abs(10.0 * math.log10(nb_power / nb_expected)) < 0.5
+
+
+def test_pmcw_fx_compression_focuses_single_peak() -> None:
+    base = _load_trihedral_scenario()
+    wf = base.waveform.model_copy(update={"type": "pmcw"})
+    sc = base.model_copy(update={"waveform": wf})
+    plat = _make_simple_platform(n_pulses=4)
+    r_srp = np.linalg.norm(plat.arp_pos_ecef - plat.aim_point_ecef[None, :], axis=1)
+    dr = 10.0
+    jones = np.zeros((4, 2, 2), dtype=np.complex128)
+    jones[:, 0, 0] = 1.0
+    bounces = BounceEventTable(
+        pulse_idx=np.arange(4, dtype=np.int64),
+        bounce_order=np.ones(4, dtype=np.int64),
+        delay_s=(2.0 / C0_MPS) * (r_srp + dr),
+        slant_range_m=r_srp + dr,
+        jones=jones,
+        material_id=np.full(4, "pec"),
+    )
+
+    eng_comp = RFChannelEngine(
+        num_samples=1023,
+        enable_thermal_noise=False,
+        enable_phase_noise=False,
+        enable_rfi=False,
+        pmcw_compress=True,
+    )
+    eng_raw = RFChannelEngine(
+        num_samples=1023,
+        enable_thermal_noise=False,
+        enable_phase_noise=False,
+        enable_rfi=False,
+        pmcw_compress=False,
+    )
+    pm_comp = eng_comp.synthesize(sc, plat, bounces)
+    pm_raw = eng_raw.synthesize(sc, plat, bounces)
+    assert not np.allclose(pm_comp.data, pm_raw.data)
+    assert isinstance(pm_comp.fx_step_hz, float)
+
+    n_os = 4096
+    prof = np.abs(np.fft.ifft(pm_comp.data[0].astype(np.complex128), n=n_os))
+    r_axis = np.arange(n_os, dtype=np.float64) * (C0_MPS / (2.0 * n_os * pm_comp.fx_step_hz))
+    peak_idx = int(np.argmax(prof))
+    assert abs(float(r_axis[peak_idx]) - dr) < 0.1
+    far_mask = np.abs(r_axis - dr) > 5.0
+    pslr_db = 20.0 * math.log10(float(prof[peak_idx]) / float(np.max(prof[far_mask])))
+    assert pslr_db > 12.0
+
+
+def test_bistatic_multibounce_guard_raises() -> None:
+    spec = _load_trihedral_scenario()
+    tx_plat = _make_simple_platform(n_pulses=4, rx_offset_east_m=0.0)
+    rx_plat = _make_simple_platform(n_pulses=4, rx_offset_east_m=400.0)
+    jones = np.zeros((4, 2, 2), dtype=np.complex128)
+    jones[:, 0, 0] = 1.0
+    bounces = BounceEventTable(
+        pulse_idx=np.arange(4, dtype=np.int64),
+        bounce_order=np.array([1, 2, 1, 1], dtype=np.int64),
+        delay_s=np.full(4, 1e-5, dtype=np.float64),
+        slant_range_m=np.full(4, 1500.0, dtype=np.float64),
+        jones=jones,
+        material_id=np.full(4, "pec"),
+        hit_pos_enu=np.zeros((4, 3), dtype=np.float64),
+    )
+    eng = RFChannelEngine(
+        num_samples=64,
+        enable_thermal_noise=False,
+        enable_phase_noise=False,
+        enable_rfi=False,
+    )
+    with pytest.raises(ValueError, match="bounce_order > 1"):
+        eng.synthesize(spec, tx_plat, bounces, rx_states=rx_plat)
+
+
+def test_rre_calibrated_noise_scaling() -> None:
+    base = _load_trihedral_scenario()
+    tx_power_w = 1000.0
+    wf = base.waveform.model_copy(update={"tx_power_w": tx_power_w})
+    sc = base.model_copy(update={"waveform": wf})
+    plat = _make_simple_platform(n_pulses=64)
+    empty = BounceEventTable(
+        pulse_idx=np.zeros(0, dtype=np.int64),
+        bounce_order=np.zeros(0, dtype=np.int64),
+        delay_s=np.zeros(0, dtype=np.float64),
+        slant_range_m=np.zeros(0, dtype=np.float64),
+        jones=np.zeros((0, 2, 2), dtype=np.complex128),
+        material_id=np.zeros(0, dtype=np.str_),
+    )
+    eng = RFChannelEngine(
+        num_samples=512,
+        seed=17,
+        enable_thermal_noise=True,
+        enable_phase_noise=False,
+        enable_rfi=False,
+    )
+    pm = eng.synthesize(sc, plat, empty)
+
+    p_noise = thermal_noise_power_w(
+        bandwidth_hz=float(wf.bandwidth_hz),
+        temp_k=float(sc.rf.temp_k),
+        noise_figure_db=float(sc.rf.noise_figure_db),
+    )
+    r_med = float(
+        np.median(np.linalg.norm(plat.arp_pos_ecef - plat.aim_point_ecef[None, :], axis=1))
+    )
+    k_rre = compute_rre_amplitude_scale(
+        tx_power_w,
+        float(sc.antenna.gain_db),
+        C0_MPS / float(wf.center_freq_hz),
+        r_med,
+        r_med,
+    )
+    p_eff_exp = p_noise / (k_rre * k_rre)
+    nesz_exp = 10.0 * math.log10(p_eff_exp)
+    assert pm.nesz_dbsm is not None
+    assert math.isclose(pm.nesz_dbsm, nesz_exp, abs_tol=1e-9)
+
+    p_meas = float(np.mean(np.abs(pm.data.astype(np.complex128)) ** 2))
+    assert abs(10.0 * math.log10(p_meas / p_eff_exp)) < 0.5
+
+
+def test_fmcw_rf_engine_rvp_uses_physical_chirp_slope() -> None:
+    base = _load_trihedral_scenario()
+    bw = 150.0e6
+    dur = 20.0e-6
+    wf = base.waveform.model_copy(
+        update={
+            "type": "fmcw",
+            "bandwidth_hz": bw,
+            "pulse_duration_s": dur,
+            "sample_rate_hz": 200.0e6,
+        }
+    )
+    sc = base.model_copy(update={"waveform": wf})
+    plat = _make_simple_platform(n_pulses=1)
+    r_srp = float(np.linalg.norm(plat.arp_pos_ecef[0] - plat.aim_point_ecef))
+    dtau = 2.0 * 10.0 / C0_MPS
+    jones = np.zeros((1, 2, 2), dtype=np.complex128)
+    jones[0, 0, 0] = 1.0
+    bounces = BounceEventTable(
+        pulse_idx=np.array([0], dtype=np.int64),
+        bounce_order=np.array([1], dtype=np.int64),
+        delay_s=np.array([(2.0 / C0_MPS) * r_srp + dtau], dtype=np.float64),
+        slant_range_m=np.array([r_srp + 10.0], dtype=np.float64),
+        jones=jones,
+        material_id=np.array(["pec"]),
+    )
+    pm_no = RFChannelEngine(
+        num_samples=64,
+        enable_thermal_noise=False,
+        enable_phase_noise=False,
+        enable_rfi=False,
+        include_rvp=False,
+    ).synthesize(sc, plat, bounces)
+    pm_rvp = RFChannelEngine(
+        num_samples=64,
+        enable_thermal_noise=False,
+        enable_phase_noise=False,
+        enable_rfi=False,
+        include_rvp=True,
+    ).synthesize(sc, plat, bounces)
+    expected_rvp_phase = math.pi * (bw / dur) * dtau * dtau
+    measured_delta = float(np.angle(pm_rvp.data[0, 0] / pm_no.data[0, 0]))
+    assert math.isclose(measured_delta, expected_rvp_phase, abs_tol=1e-4)

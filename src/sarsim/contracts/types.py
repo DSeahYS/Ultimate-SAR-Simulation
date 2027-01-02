@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -75,6 +76,12 @@ class ComplexPulseMatrix:
     arp_pos_ecef: FloatArray
     arp_vel_ecef: FloatArray
     polarization: str = "HH"
+    rx_pos_ecef: FloatArray | None = None
+    rx_vel_ecef: FloatArray | None = None
+    collect_type: Literal["MONOSTATIC", "BISTATIC"] = "MONOSTATIC"
+    mode_type: str = "SPOTLIGHT"
+    collect_start: datetime | None = None
+    nesz_dbsm: float | None = None
 
     def __post_init__(self) -> None:
         if self.data.ndim != 2:
@@ -103,4 +110,12 @@ class ComplexPulseMatrix:
         if isinstance(self.fx_step_hz, np.ndarray) and self.fx_step_hz.shape != (n_pulses,):
             raise ValueError(
                 f"fx_step_hz array must be ({n_pulses},), got {self.fx_step_hz.shape}"
+            )
+        if self.rx_pos_ecef is not None and self.rx_pos_ecef.shape != (n_pulses, 3):
+            raise ValueError(
+                f"rx_pos_ecef must be ({n_pulses}, 3), got {self.rx_pos_ecef.shape}"
+            )
+        if self.rx_vel_ecef is not None and self.rx_vel_ecef.shape != (n_pulses, 3):
+            raise ValueError(
+                f"rx_vel_ecef must be ({n_pulses}, 3), got {self.rx_vel_ecef.shape}"
             )

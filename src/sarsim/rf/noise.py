@@ -155,3 +155,61 @@ def inject_rfi_tones(
     if signal.dtype == np.complex64:
         return np.asarray(out, dtype=np.complex64)
     return np.asarray(out, dtype=np.complex128)
+
+
+def inject_rfi_tones_fx(
+    data: Complex64Array | Complex128Array,
+    fx0_hz: float,
+    fx_step_hz: float,
+    center_freq_hz: float,
+    timestamps_s: FloatArray,
+    tones: Sequence[RfiTone],
+    noise_power_w: float,
+    seed: int | np.random.Generator | None = None,
+) -> Complex64Array | Complex128Array:
+    """Inject CW and narrowband RFI directly into physical FX frequency bins.
+
+    Satisfies Parseval normalization so average power across the ``n_samples`` frequency
+    bins equals ``noise_power_w * 10**(inr_db / 10)``.
+    """
+    if fx_step_hz <= 0.0:
+        raise ValueError("fx_step_hz must be > 0")
+    if noise_power_w <= 0.0:
+        raise ValueError("noise_power_w must be > 0")
+    arr = np.asarray(data, dtype=np.complex128)
+    if arr.ndim != 2:
+        raise ValueError(f"data must be 2D [N_pulses, N_samples], got {arr.shape}")
+    n_pulses, n_samples = arr.shape
+    ts = np.asarray(timestamps_s, dtype=np.float64)
+    if ts.shape != (n_pulses,):
+        raise ValueError(f"timestamps_s must be ({n_pulses},), got {ts.shape}")
+    if not tones or n_samples == 0 or n_pulses == 0:
+        return data.copy()
+
+    out = arr.copy()
+    freqs = fx0_hz + np.arange(n_samples, dtype=np.float64) * fx_step_hz
+    rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
+
+    for tone in tones:
+        if tone.bandwidth_hz < 0.0:
+            raise ValueError("tone.bandwidth_hz must be >= 0")
+        p_tone = noise_power_w * (10.0 ** (tone.inr_db / 10.0))
+        f_abs = center_freq_hz + tone.freq_offset_hz
+        if tone.bandwidth_hz <= fx_step_hz:
+            bin_idx = int(round((f_abs - fx0_hz) / fx_step_hz))
+            if 0 <= bin_idx < n_samples:
+                amp = math.sqrt(p_tone * float(n_samples))
+                phase = 2.0 * math.pi * f_abs * ts + tone.phase_rad
+                out[:, bin_idx] += amp * np.exp(1j * phase)
+        else:
+            half_bw = 0.5 * tone.bandwidth_hz
+            bins = np.flatnonzero((freqs >= f_abs - half_bw) & (freqs <= f_abs + half_bw))
+            if bins.size > 0:
+                sigma = math.sqrt(0.5 * p_tone * float(n_samples) / float(max(bins.size, 1)))
+                re = rng.standard_normal((n_pulses, bins.size))
+                im = rng.standard_normal((n_pulses, bins.size))
+                out[:, bins] += sigma * (re + 1j * im)
+
+    if data.dtype == np.complex64:
+        return np.asarray(out, dtype=np.complex64)
+    return np.asarray(out, dtype=np.complex128)

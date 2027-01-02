@@ -98,7 +98,7 @@ def lfm_matched_filter(
 
     n_os = n_lin * oversample
     spec_s = np.fft.fftshift(spec)
-    pad_left = (n_os - n_lin) // 2
+    pad_left = n_os // 2 - n_lin // 2
     pad_right = n_os - n_lin - pad_left
     spec_os = np.pad(spec_s, (pad_left, pad_right))
     raw_os = np.fft.ifft(np.fft.ifftshift(spec_os)) * (oversample / norm)

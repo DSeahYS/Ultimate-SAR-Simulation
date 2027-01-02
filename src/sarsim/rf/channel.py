@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -10,7 +11,7 @@ from sarsim.rf.noise import (
     RfiTone,
     add_thermal_noise,
     generate_flicker_phase_noise,
-    inject_rfi_tones,
+    inject_rfi_tones_fx,
     thermal_noise_power_w,
 )
 from sarsim.rf.waveforms import generate_pmcw_sequence
@@ -30,7 +31,30 @@ _POL_INDEX: dict[str, tuple[int, int]] = {
     "VV": (1, 1),
 }
 
+_MODE_TYPE_MAP: dict[str, str] = {
+    "spotlight": "SPOTLIGHT",
+    "sliding_spotlight": "DYNAMIC STRIPMAP",
+    "stripmap": "STRIPMAP",
+    "burst": "DYNAMIC STRIPMAP",
+}
+
 _FREQ_BLOCK_SIZE = 64
+
+
+def compute_rre_amplitude_scale(
+    tx_power_w: float,
+    gain_db: float,
+    wavelength_m: float,
+    r_tx_m: float,
+    r_rx_m: float,
+) -> float:
+    """Return one-way radar range equation amplitude scaling factor [sqrt(W)/m]."""
+    if tx_power_w <= 0.0 or wavelength_m <= 0.0 or r_tx_m <= 0.0 or r_rx_m <= 0.0:
+        raise ValueError("tx_power_w, wavelength_m, r_tx_m, and r_rx_m must be > 0")
+    gain_lin = 10.0 ** (gain_db / 10.0)
+    num = math.sqrt(tx_power_w) * gain_lin * wavelength_m
+    den = ((4.0 * math.pi) ** 1.5) * r_tx_m * r_rx_m
+    return float(num / den)
 
 
 def compute_monostatic_delay_s(
@@ -119,6 +143,7 @@ class RFChannelEngine:
         enable_rfi: bool = True,
         include_rvp: bool = False,
         pmcw_order: int = 10,
+        pmcw_compress: bool = True,
     ) -> None:
         if num_samples is not None and num_samples < 1:
             raise ValueError("num_samples must be >= 1")
@@ -129,6 +154,7 @@ class RFChannelEngine:
         self.enable_rfi = bool(enable_rfi)
         self.include_rvp = bool(include_rvp)
         self.pmcw_order = int(pmcw_order)
+        self.pmcw_compress = bool(pmcw_compress)
 
     def _resolve_num_samples(self, scenario: ScenarioSpec) -> int:
         if self.num_samples is not None:
@@ -188,6 +214,13 @@ class RFChannelEngine:
                 raise ValueError("bounces.pulse_idx contains out-of-bounds pulse index")
 
             if rx_states is not None:
+                b_order = np.asarray(bounces.bounce_order, dtype=np.int64)
+                if np.any(b_order > 1):
+                    raise ValueError(
+                        "Bistatic multi-bounce synthesis requires separate tx/rx path "
+                        "decomposition; bounce_order > 1 is unsupported with monostatic "
+                        "BounceEventTable"
+                    )
                 assert bounces.hit_pos_enu is not None
                 ref_ecef = srp_all[n_pulses // 2]
                 lat0, lon0, _alt0 = ecef_to_geodetic(ref_ecef)
@@ -197,13 +230,7 @@ class RFChannelEngine:
                 )
                 r_tx = np.linalg.norm(hit_ecef - tx_pos[p_idx], axis=1)
                 r_rx = np.linalg.norm(hit_ecef - rx_pos[p_idx], axis=1)
-                b_order = np.asarray(bounces.bounce_order, dtype=np.int64)
-                mono_delay = np.asarray(bounces.delay_s, dtype=np.float64)
-                delay_m = np.where(
-                    b_order == 1,
-                    (r_tx + r_rx) / C0_MPS,
-                    0.5 * mono_delay + r_rx / C0_MPS,
-                )
+                delay_m = (r_tx + r_rx) / C0_MPS
             else:
                 delay_m = np.asarray(bounces.delay_s, dtype=np.float64)
 
@@ -225,7 +252,7 @@ class RFChannelEngine:
             fine_indices = np.arange(_FREQ_BLOCK_SIZE, dtype=np.float64)
             rvp_slope = (
                 float(wf.bandwidth_hz / wf.pulse_duration_s)
-                if (wf.type == "fmcw" and self.include_rvp)
+                if (wf.type == "fmcw" and self.include_rvp and n_samples > 1)
                 else 0.0
             )
 
@@ -247,46 +274,84 @@ class RFChannelEngine:
 
             if wf.type == "pmcw":
                 code = generate_pmcw_sequence(order=self.pmcw_order)
-                code_fft = np.fft.fft(code, n=n_samples)
-                norm = math.sqrt(float(code.size + 1))
-                data *= (code_fft / norm)[None, :]
+                code_fft = np.fft.fftshift(np.fft.fft(code, n=n_samples))
+                if self.pmcw_compress:
+                    data *= ((np.abs(code_fft) ** 2) / float(code.size + 1))[None, :]
+                else:
+                    data *= (code_fft / math.sqrt(float(code.size + 1)))[None, :]
 
-        # Deterministic child RNG streams for phase noise and thermal noise.
         ss = np.random.SeedSequence(self.seed)
-        rng_phase, rng_therm = (np.random.default_rng(s) for s in ss.spawn(2))
+        rng_phase, rng_therm, rng_slow, rng_rfi = (np.random.default_rng(s) for s in ss.spawn(4))
 
         use_phase_noise = (
             scenario.rf.phase_noise.enabled
             if self.enable_phase_noise is None
             else self.enable_phase_noise
         )
-        if use_phase_noise and n_samples >= 4:
-            phi_noise = generate_flicker_phase_noise(
-                n_samples=n_samples,
-                sample_rate_hz=float(wf.sample_rate_hz),
+        if use_phase_noise:
+            if n_samples >= 4:
+                phi_noise = generate_flicker_phase_noise(
+                    n_samples=n_samples,
+                    sample_rate_hz=float(wf.sample_rate_hz),
+                    dbc_hz_1khz=float(scenario.rf.phase_noise.dbc_hz_1khz),
+                    corner_hz=float(scenario.rf.phase_noise.corner_hz),
+                    batch_size=n_pulses,
+                    seed=rng_phase,
+                )
+                data *= np.exp(1j * phi_noise)
+            n_slow = max(n_pulses * 4, 256)
+            phi_slow_full = generate_flicker_phase_noise(
+                n_samples=n_slow,
+                sample_rate_hz=float(wf.prf_hz),
                 dbc_hz_1khz=float(scenario.rf.phase_noise.dbc_hz_1khz),
                 corner_hz=float(scenario.rf.phase_noise.corner_hz),
-                batch_size=n_pulses,
-                seed=rng_phase,
+                batch_size=1,
+                seed=rng_slow,
             )
-            data *= np.exp(1j * phi_noise)
+            slow_start = (n_slow - n_pulses) // 2
+            phi_slow = phi_slow_full[slow_start : slow_start + n_pulses]
+            data *= np.exp(1j * phi_slow[:, None])
 
         p_noise = thermal_noise_power_w(
             bandwidth_hz=bw,
             temp_k=float(scenario.rf.temp_k),
             noise_figure_db=float(scenario.rf.noise_figure_db),
         )
-        if self.enable_thermal_noise:
-            data = np.asarray(
-                add_thermal_noise(
-                    data,
-                    bandwidth_hz=bw,
-                    temp_k=float(scenario.rf.temp_k),
-                    noise_figure_db=float(scenario.rf.noise_figure_db),
-                    seed=rng_therm,
-                ),
-                dtype=np.complex128,
+        if wf.tx_power_w is not None:
+            r_tx_med = float(np.median(np.linalg.norm(tx_pos - srp_all, axis=1)))
+            r_rx_med = float(np.median(np.linalg.norm(rx_pos - srp_all, axis=1)))
+            wl = C0_MPS / fc
+            k_rre = compute_rre_amplitude_scale(
+                float(wf.tx_power_w),
+                float(scenario.antenna.gain_db),
+                wl,
+                r_tx_med,
+                r_rx_med,
             )
+            p_noise_eff = p_noise / max(k_rre * k_rre, 1e-60)
+            nesz_dbsm: float | None = float(10.0 * math.log10(max(p_noise_eff, 1e-60)))
+        else:
+            p_noise_eff = p_noise
+            nesz_dbsm = None
+
+        if self.enable_thermal_noise:
+            if wf.tx_power_w is not None:
+                sigma = math.sqrt(0.5 * p_noise_eff)
+                data = data + sigma * (
+                    rng_therm.standard_normal(data.shape)
+                    + 1j * rng_therm.standard_normal(data.shape)
+                )
+            else:
+                data = np.asarray(
+                    add_thermal_noise(
+                        data,
+                        bandwidth_hz=bw,
+                        temp_k=float(scenario.rf.temp_k),
+                        noise_figure_db=float(scenario.rf.noise_figure_db),
+                        seed=rng_therm,
+                    ),
+                    dtype=np.complex128,
+                )
 
         if self.enable_rfi and scenario.rf.rfi_tones:
             rfi_tones = [
@@ -298,16 +363,23 @@ class RFChannelEngine:
                 for t in scenario.rf.rfi_tones
             ]
             data = np.asarray(
-                inject_rfi_tones(
+                inject_rfi_tones_fx(
                     data,
-                    sample_rate_hz=float(wf.sample_rate_hz),
+                    fx0_hz=fx0,
+                    fx_step_hz=fx_step,
+                    center_freq_hz=fc,
+                    timestamps_s=np.asarray(platform.timestamps_s, dtype=np.float64),
                     tones=rfi_tones,
-                    noise_power_w=p_noise,
+                    noise_power_w=p_noise_eff,
+                    seed=rng_rfi,
                 ),
                 dtype=np.complex128,
             )
 
         srp_out: FloatArray = srp_all[0] if np.allclose(srp_all, srp_all[0]) else srp_all
+        collect_type: Literal["MONOSTATIC", "BISTATIC"] = (
+            "BISTATIC" if rx_states is not None else "MONOSTATIC"
+        )
         return ComplexPulseMatrix(
             data=data.astype(np.complex64),
             timestamps_s=np.asarray(platform.timestamps_s, dtype=np.float64),
@@ -317,4 +389,14 @@ class RFChannelEngine:
             arp_pos_ecef=tx_pos,
             arp_vel_ecef=np.asarray(platform.arp_vel_ecef, dtype=np.float64),
             polarization=polarization,
+            rx_pos_ecef=rx_pos if rx_states is not None else None,
+            rx_vel_ecef=(
+                np.asarray(rx_states.arp_vel_ecef, dtype=np.float64)
+                if rx_states is not None
+                else None
+            ),
+            collect_type=collect_type,
+            mode_type=_MODE_TYPE_MAP[scenario.processing.mode],
+            collect_start=scenario.trajectory.epoch,
+            nesz_dbsm=nesz_dbsm,
         )

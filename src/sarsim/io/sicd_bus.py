@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import os
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -12,6 +15,7 @@ from numpy.typing import NDArray
 from sarkit.verification import SicdConsistency
 
 SICD_NS = "urn:SICD:1.3.0"
+C0_MPS = 299_792_458.0
 
 
 def _default_geometry() -> tuple[
@@ -63,21 +67,74 @@ def _build_sicd_xml(
     collect_start = meta.get("collect_start", datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC))
     if isinstance(collect_start, str):
         collect_start = datetime.fromisoformat(collect_start)
-    collect_duration = float(meta.get("collect_duration_s", 1.0))
+
+    arp_hist_raw = meta.get("arp_pos_history_ecf")
+    tx_time_raw = meta.get("tx_time_s")
+    arp_hist = np.asarray(arp_hist_raw, dtype=np.float64) if arp_hist_raw is not None else None
+    tx_time = np.asarray(tx_time_raw, dtype=np.float64) if tx_time_raw is not None else None
+    use_curved_poly = (
+        arp_hist is not None
+        and tx_time is not None
+        and arp_hist.ndim == 2
+        and arp_hist.shape[1] == 3
+        and tx_time.ndim == 1
+        and arp_hist.shape[0] == tx_time.shape[0]
+        and arp_hist.shape[0] >= 4
+    )
 
     scp_ecf = np.asarray(meta.get("scp_ecf", default_scp), dtype=np.float64)
     scp_llh = np.asarray(wgs84.cartesian_to_geodetic(scp_ecf), dtype=np.float64)
-    arp_pos = np.asarray(meta.get("arp_pos_ecf", default_arp), dtype=np.float64)
-    arp_vel = np.asarray(meta.get("arp_vel_ecf", default_vel), dtype=np.float64)
+    if use_curved_poly:
+        assert arp_hist is not None and tx_time is not None
+        t_rel = tx_time - tx_time[0]
+        collect_duration = float(meta.get("collect_duration_s", max(float(t_rel[-1]), 1e-6)))
+        mid_idx = arp_hist.shape[0] // 2
+        scp_time = float(t_rel[mid_idx])
+        deg = min(5, int(arp_hist.shape[0]) - 1)
+        arp_poly = np.column_stack(
+            [
+                np.polynomial.Polynomial.fit(t_rel, arp_hist[:, axis], deg).convert().coef
+                for axis in range(3)
+            ]
+        )
+        arp_pos = (
+            np.asarray(meta["arp_pos_ecf"], dtype=np.float64)
+            if meta.get("arp_pos_ecf") is not None
+            else arp_hist[mid_idx]
+        )
+        if meta.get("arp_vel_ecf") is not None:
+            arp_vel = np.asarray(meta["arp_vel_ecf"], dtype=np.float64)
+        else:
+            arp_vel = np.asarray(
+                np.polynomial.polynomial.polyval(
+                    scp_time, np.polynomial.polynomial.polyder(arp_poly, m=1)
+                ),
+                dtype=np.float64,
+            ).reshape(3)
+    else:
+        collect_duration = float(meta.get("collect_duration_s", 1.0))
+        scp_time = 0.5 * collect_duration
+        arp_pos = np.asarray(meta.get("arp_pos_ecf", default_arp), dtype=np.float64)
+        arp_vel = np.asarray(meta.get("arp_vel_ecf", default_vel), dtype=np.float64)
+        arp_origin = arp_pos - scp_time * arp_vel
+        arp_poly = np.vstack([arp_origin, arp_vel])
 
     up = np.asarray(wgs84.up(scp_llh), dtype=np.float64)
     los_from_arp = scp_ecf - arp_pos
-    row_proj = los_from_arp - np.dot(los_from_arp, up) * up
-    u_row = _unit(row_proj)
-    # Choose cross-range unit vector orthogonal to u_row and local up, aligned with arp_vel.
-    u_col = _unit(np.cross(up, u_row))
-    if float(np.dot(u_col, arp_vel)) < 0.0:
-        u_col = -u_col
+    if meta.get("u_row_ecf") is not None:
+        u_row = _unit(np.asarray(meta["u_row_ecf"], dtype=np.float64))
+    else:
+        row_proj = los_from_arp - np.dot(los_from_arp, up) * up
+        if float(np.linalg.norm(row_proj)) <= 1e-3:
+            raise ValueError("Nadir geometry: horizontal LOS projection norm must be > 1e-3 m")
+        u_row = _unit(row_proj)
+
+    if meta.get("u_col_ecf") is not None:
+        u_col = _unit(np.asarray(meta["u_col_ecf"], dtype=np.float64))
+    else:
+        u_col = _unit(np.cross(up, u_row))
+        if float(np.dot(u_col, arp_vel)) < 0.0:
+            u_col = -u_col
 
     row_ss = float(meta.get("row_ss_m", 1.0))
     col_ss = float(meta.get("col_ss_m", 1.0))
@@ -91,10 +148,30 @@ def _build_sicd_xml(
 
     scp_row = n_rows // 2
     scp_col = n_cols // 2
-    row_bw = 0.8 / row_ss
-    col_bw = 0.8 / col_ss
-    row_wid = 0.886 / row_bw
-    col_wid = 0.886 / col_bw
+    cos_graze = max(abs(float(np.dot(_unit(los_from_arp), u_row))), 1e-6)
+    row_kctr = (2.0 * center_freq_hz / C0_MPS) * cos_graze
+    if meta.get("row_imp_resp_bw") is not None:
+        row_bw = float(meta["row_imp_resp_bw"])
+        if row_bw <= 0.0:
+            raise ValueError(f"row_imp_resp_bw must be > 0, got {row_bw}")
+    elif "bandwidth_hz" in meta and bandwidth_hz > 0.0:
+        row_bw = min((2.0 * bandwidth_hz / C0_MPS) * cos_graze, 1.0 / row_ss)
+    else:
+        row_bw = 0.8 / row_ss
+
+    if meta.get("col_imp_resp_bw") is not None:
+        col_bw = float(meta["col_imp_resp_bw"])
+        if col_bw <= 0.0:
+            raise ValueError(f"col_imp_resp_bw must be > 0, got {col_bw}")
+    elif "aperture_angle_rad" in meta and float(meta["aperture_angle_rad"]) > 0.0:
+        ap_rad = float(meta["aperture_angle_rad"])
+        col_bw = min((2.0 * center_freq_hz / C0_MPS) * 2.0 * math.sin(0.5 * ap_rad), 1.0 / col_ss)
+    else:
+        col_bw = 0.8 / col_ss
+
+    wid_factor = (1.18 if meta.get("window") else 1.0) * 0.886
+    row_wid = wid_factor / row_bw
+    col_wid = wid_factor / col_bw
 
     root = etree.Element(f"{{{SICD_NS}}}SICD", nsmap={None: SICD_NS})
     tree = etree.ElementTree(root)
@@ -137,7 +214,6 @@ def _build_sicd_xml(
         lon_el = etree.SubElement(icp, f"{{{SICD_NS}}}Lon")
         lon_el.text = f"{float(pt_llh[1]):.10f}"
 
-    scp_time = 0.5 * collect_duration
     _set_path(xh, root, "Grid/ImagePlane", "GROUND")
     _set_path(xh, root, "Grid/Type", "RGAZIM")
     _set_path(xh, root, "Grid/TimeCOAPoly", np.array([[scp_time]], dtype=np.float64))
@@ -147,7 +223,7 @@ def _build_sicd_xml(
     _set_path(xh, root, "Grid/Row/ImpRespWid", row_wid)
     _set_path(xh, root, "Grid/Row/Sgn", -1)
     _set_path(xh, root, "Grid/Row/ImpRespBW", row_bw)
-    _set_path(xh, root, "Grid/Row/KCtr", 2.0 * center_freq_hz / 299_792_458.0)
+    _set_path(xh, root, "Grid/Row/KCtr", row_kctr)
     _set_path(xh, root, "Grid/Row/DeltaK1", -0.5 * row_bw)
     _set_path(xh, root, "Grid/Row/DeltaK2", 0.5 * row_bw)
 
@@ -163,8 +239,6 @@ def _build_sicd_xml(
     _set_path(xh, root, "Timeline/CollectStart", collect_start.astimezone(UTC))
     _set_path(xh, root, "Timeline/CollectDuration", collect_duration)
 
-    arp_origin = arp_pos - scp_time * arp_vel
-    arp_poly = np.vstack([arp_origin, arp_vel])
     _set_path(xh, root, "Position/ARPPoly", arp_poly)
 
     tx_fmin = center_freq_hz - 0.5 * bandwidth_hz
@@ -184,21 +258,36 @@ def _build_sicd_xml(
     assert rcv_el is not None
     rcv_el.set("size", "1")
 
+    t_start_proc = float(meta.get("t_start_proc", 0.0))
+    az_autofocus = str(meta.get("az_autofocus", "NO"))
+    rg_autofocus = str(meta.get("rg_autofocus", "NO"))
     _set_path(xh, root, "ImageFormation/RcvChanProc/NumChanProc", 1)
     _set_path(xh, root, "ImageFormation/RcvChanProc/ChanIndex", 1)
     _set_path(xh, root, "ImageFormation/TxRcvPolarizationProc", tx_rcv_pol)
-    _set_path(xh, root, "ImageFormation/TStartProc", 0.0)
+    _set_path(xh, root, "ImageFormation/TStartProc", t_start_proc)
     _set_path(xh, root, "ImageFormation/TEndProc", collect_duration)
     _set_path(xh, root, "ImageFormation/TxFrequencyProc/MinProc", tx_fmin)
     _set_path(xh, root, "ImageFormation/TxFrequencyProc/MaxProc", tx_fmax)
     _set_path(xh, root, "ImageFormation/ImageFormAlgo", image_form_algo)
     _set_path(xh, root, "ImageFormation/STBeamComp", "NO")
     _set_path(xh, root, "ImageFormation/ImageBeamComp", "NO")
-    _set_path(xh, root, "ImageFormation/AzAutofocus", "NO")
-    _set_path(xh, root, "ImageFormation/RgAutofocus", "NO")
+    _set_path(xh, root, "ImageFormation/AzAutofocus", az_autofocus)
+    _set_path(xh, root, "ImageFormation/RgAutofocus", rg_autofocus)
 
     scpcoa_el = sks.compute_scp_coa(tree)
     root.append(scpcoa_el)
+
+    noise_level_db = meta.get("noise_level_db")
+    if noise_level_db is not None:
+        noise_val = float(noise_level_db)
+        if math.isfinite(noise_val):
+            _set_path(xh, root, "Radiometric/NoiseLevel/NoiseLevelType", "ABSOLUTE")
+            _set_path(
+                xh,
+                root,
+                "Radiometric/NoiseLevel/NoisePoly",
+                np.array([[noise_val]], dtype=np.float64),
+            )
     return tree
 
 
@@ -238,10 +327,22 @@ def write_sicd(
         de_subheader_part=sks.NitfDeSubheaderPart(security=sec),
     )
 
-    with out_path.open("wb") as fh:
-        writer = sks.NitfWriter(fh, nitf_meta)
-        writer.write_image(img)
-        writer.close()
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent,
+            suffix=".sicd.tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            writer = sks.NitfWriter(fh, nitf_meta)
+            writer.write_image(img)
+            writer.close()
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 

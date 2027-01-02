@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from sarsim.contracts.types import BounceEventTable, ComplexPulseMatrix, PlatformStateTable
-from sarsim.schema.scenario import ScenarioSpec
+from sarsim.schema.scenario import Polarization, ScenarioSpec
 
 
 @runtime_checkable
@@ -31,6 +31,9 @@ class RFEngineBackend(Protocol):
         scenario: ScenarioSpec,
         platform: PlatformStateTable,
         bounces: BounceEventTable,
+        *,
+        polarization: Polarization = "HH",
+        rx_states: PlatformStateTable | None = None,
     ) -> ComplexPulseMatrix: ...
 
 

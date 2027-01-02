@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import lxml.etree as etree
 import numpy as np
@@ -76,6 +76,8 @@ def _build_cphd_xml(
     pvps: NDArray[Any],
     pvp_itemsize: int,
     collection_start: datetime,
+    collect_type: str,
+    mode_type: str,
 ) -> etree._ElementTree:
     n_pulses, n_samples = pulses.data.shape
     ref_idx = n_pulses // 2
@@ -101,8 +103,8 @@ def _build_cphd_xml(
 
     _set_path(xh, root, "CollectionID/CollectorName", collection_id)
     _set_path(xh, root, "CollectionID/CoreName", collection_id)
-    _set_path(xh, root, "CollectionID/CollectType", "MONOSTATIC")
-    _set_path(xh, root, "CollectionID/RadarMode/ModeType", "SPOTLIGHT")
+    _set_path(xh, root, "CollectionID/CollectType", collect_type)
+    _set_path(xh, root, "CollectionID/RadarMode/ModeType", mode_type)
     _set_path(xh, root, "CollectionID/Classification", "UNCLASSIFIED")
     _set_path(xh, root, "CollectionID/ReleaseInfo", "UNCLASSIFIED")
 
@@ -219,6 +221,9 @@ def write_cphd(
     collection_id: str = "SARSIM",
     tx_pol: str = "H",
     rx_pol: str = "H",
+    collect_start: datetime | None = None,
+    mode_type: str | None = None,
+    collect_type: str | None = None,
 ) -> Path:
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,12 +236,37 @@ def write_cphd(
     if np.any(fx_step_arr <= 0):
         raise ValueError("fx_step_hz must be strictly positive")
     fx1_arr = fx0_arr
-    fx2_arr = fx0_arr + max(n_samples - 1, 1) * fx_step_arr
+    fx2_arr = fx0_arr + max(n_samples - 1, 0) * fx_step_arr
 
     srp_arr = _broadcast_srp(pulses.srp_ecef, n_pulses)
     tx_time = np.asarray(pulses.timestamps_s, dtype=np.float64)
-    slant_range = np.linalg.norm(pulses.arp_pos_ecef - srp_arr, axis=1)
-    rcv_time = tx_time + 2.0 * slant_range / C0_MPS
+    resolved_collect_type = collect_type or pulses.collect_type
+    resolved_mode_type = mode_type or pulses.mode_type
+    is_bistatic = pulses.rx_pos_ecef is not None or resolved_collect_type == "BISTATIC"
+    if is_bistatic:
+        resolved_collect_type = "BISTATIC"
+        rcv_pos = (
+            np.asarray(pulses.rx_pos_ecef, dtype=np.float64)
+            if pulses.rx_pos_ecef is not None
+            else np.asarray(pulses.arp_pos_ecef, dtype=np.float64)
+        )
+        rcv_vel = (
+            np.asarray(pulses.rx_vel_ecef, dtype=np.float64)
+            if pulses.rx_vel_ecef is not None
+            else (
+                np.asarray(pulses.arp_vel_ecef, dtype=np.float64)
+                if pulses.rx_pos_ecef is None
+                else np.zeros_like(rcv_pos)
+            )
+        )
+        r_tx = np.linalg.norm(pulses.arp_pos_ecef - srp_arr, axis=1)
+        r_rx = np.linalg.norm(rcv_pos - srp_arr, axis=1)
+        rcv_time = tx_time + (r_tx + r_rx) / C0_MPS
+    else:
+        rcv_pos = np.asarray(pulses.arp_pos_ecef, dtype=np.float64)
+        rcv_vel = np.asarray(pulses.arp_vel_ecef, dtype=np.float64)
+        r_tx = np.linalg.norm(pulses.arp_pos_ecef - srp_arr, axis=1)
+        rcv_time = tx_time + 2.0 * r_tx / C0_MPS
 
     toa_half = float(0.4 / np.max(fx_step_arr))
     toa1 = -toa_half
@@ -248,8 +278,8 @@ def write_cphd(
     pvps["TxPos"] = pulses.arp_pos_ecef
     pvps["TxVel"] = pulses.arp_vel_ecef
     pvps["RcvTime"] = rcv_time
-    pvps["RcvPos"] = pulses.arp_pos_ecef
-    pvps["RcvVel"] = pulses.arp_vel_ecef
+    pvps["RcvPos"] = rcv_pos
+    pvps["RcvVel"] = rcv_vel
     pvps["SRPPos"] = srp_arr
     pvps["aFDOP"] = 0.0
     pvps["aFRR1"] = 0.0
@@ -263,7 +293,9 @@ def write_cphd(
     pvps["SCSS"] = fx_step_arr
 
     channel_id = f"CH_{tx_pol}{rx_pol}"
-    collection_start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    collection_start = (
+        collect_start or pulses.collect_start or datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    )
     xmltree = _build_cphd_xml(
         pulses,
         collection_id=collection_id,
@@ -279,6 +311,8 @@ def write_cphd(
         pvps=pvps,
         pvp_itemsize=pvp_dtype.itemsize,
         collection_start=collection_start,
+        collect_type=resolved_collect_type,
+        mode_type=resolved_mode_type,
     )
 
     schema_path = skc.VERSION_INFO[CPHD_NS]["schema"]
@@ -331,6 +365,24 @@ def read_cphd(
     srp_all = np.asarray(pvps["SRPPos"], dtype=np.float64)
     srp: NDArray[np.float64] = srp_all[0] if np.allclose(srp_all, srp_all[0]) else srp_all
 
+    collect_type_str = xmltree.findtext("./{*}CollectionID/{*}CollectType") or "MONOSTATIC"
+    collect_type_val: Literal["MONOSTATIC", "BISTATIC"] = (
+        "BISTATIC" if collect_type_str == "BISTATIC" else "MONOSTATIC"
+    )
+    mode_type_str = xmltree.findtext("./{*}CollectionID/{*}RadarMode/{*}ModeType") or "SPOTLIGHT"
+    collect_start_str = xmltree.findtext("./{*}Global/{*}Timeline/{*}CollectionStart")
+    collect_start_val = (
+        datetime.fromisoformat(collect_start_str.replace("Z", "+00:00"))
+        if collect_start_str
+        else None
+    )
+    rx_pos_out = (
+        np.asarray(pvps["RcvPos"], dtype=np.float64) if collect_type_val == "BISTATIC" else None
+    )
+    rx_vel_out = (
+        np.asarray(pvps["RcvVel"], dtype=np.float64) if collect_type_val == "BISTATIC" else None
+    )
+
     pulses = ComplexPulseMatrix(
         data=signal_c64,
         timestamps_s=np.asarray(pvps["TxTime"], dtype=np.float64),
@@ -340,12 +392,20 @@ def read_cphd(
         arp_pos_ecef=np.asarray(pvps["TxPos"], dtype=np.float64),
         arp_vel_ecef=np.asarray(pvps["TxVel"], dtype=np.float64),
         polarization=f"{tx_pol_s}{rx_pol_s}",
+        rx_pos_ecef=rx_pos_out,
+        rx_vel_ecef=rx_vel_out,
+        collect_type=collect_type_val,
+        mode_type=mode_type_str,
+        collect_start=collect_start_val,
     )
 
     root_ns = etree.QName(xmltree.getroot()).namespace
     meta: dict[str, Any] = {
         "collection_id": xmltree.findtext("./{*}CollectionID/{*}CoreName") or "",
         "collector_name": xmltree.findtext("./{*}CollectionID/{*}CollectorName") or "",
+        "collect_type": collect_type_val,
+        "mode_type": mode_type_str,
+        "collect_start": collect_start_str or "",
         "channel_id": channel_id,
         "schema_ns": root_ns,
         "tx_pol": tx_pol_s,
